@@ -1,0 +1,35 @@
+{
+  "trained_at_utc": "2026-12-12T11:06:08.768017+00:00",
+  "train_source": "C:\\Users\\AYUSH\\Desktop\\New folder (4)\\data\\processed\\train_features.csv",
+  "train_benign_windows": 153,
+  "window_seconds": 1.0,
+  "feature_columns": [
+    "packet_count",
+    "total_bytes",
+    "average_packet_size",
+    "packets_per_second",
+    "bytes_per_second",
+    "tcp_packet_count",
+    "udp_packet_count",
+    "unique_source_ips",
+    "unique_destination_ips",
+    "unique_destination_ports",
+    "tcp_ratio",
+    "udp_ratio",
+    "protocol_diversity"
+  ],
+  "hyperparameters": {
+    "algorithm": "IsolationForest",
+    "n_estimators": 200,
+    "max_samples": "auto",
+    "contamination": 0.05,
+    "max_features": 1.0,
+    "random_state": 42,
+    "anomaly_score_threshold": 0.0
+  },
+  "decision_rule": "ANOMALOUS if decision_function(X_scaled) < anomaly_score_threshold else NORMAL",
+  "artifacts": {
+    "preprocessor": "feature_preprocessor.joblib",
+    "model": "isolation_forest.joblib"
+  }
+}
