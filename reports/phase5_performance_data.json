@@ -1,0 +1,15 @@
+{
+  "benchmark_rows": 150000,
+  "benchmark_windows": 300,
+  "phase4_chunked_ms": 3686.99,
+  "phase4_chunked_peak_mib": 9.13,
+  "phase5_adaptive_chunked_ms": 3328.93,
+  "phase5_adaptive_chunked_peak_mib": 9.08,
+  "phase5_adaptive_overhead_ms": -358.06,
+  "phase5_adaptive_throughput_rows_per_sec": 45059.6,
+  "v2_common_packet_extract_150k_ms": 1276.29,
+  "v2_common_packet_extract_peak_mib": 32.62,
+  "v2_window_rich_ensemble_929w_ms": 965.47,
+  "v2_window_rich_ensemble_per_window_ms": 1.0393,
+  "v2_window_rich_ensemble_peak_mib": 2.31
+}

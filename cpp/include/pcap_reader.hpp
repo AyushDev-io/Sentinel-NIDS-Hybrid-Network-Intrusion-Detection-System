@@ -17,6 +17,8 @@ struct PacketRecord {
     std::optional<uint16_t> src_port;   // Present for TCP/UDP when header fits
     std::optional<uint16_t> dst_port;   // Present for TCP/UDP when header fits
     std::string protocol = "OTHER";     // TCP, UDP, ICMP, ARP, OTHER, etc.
+    uint8_t tcp_flags = 0;              // Raw TCP flag bits when TCP header >= 14 bytes
+    bool has_tcp_flags = false;         // True if tcp_flags byte was parsed
     bool truncated = false;             // True if packet data was shorter than expected
 };
 

@@ -26,7 +26,8 @@ TrafficSummary compute_traffic_summary(const PcapReadResult& result);
 
 bool write_packets_csv(const std::string& output_path,
                        const std::vector<PacketRecord>& packets,
-                       std::string& error_msg);
+                       std::string& error_msg,
+                       const std::string& schema_version = "v1");
 
 bool write_summary_json(const std::string& output_path,
                         const std::string& input_file,

@@ -122,12 +122,36 @@ def test_normal_not_stored_and_anomalous_stored_via_local_pcap_replay(tmp_path: 
 
 def test_cli_alerts_retrieval_empty_and_populated(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     db_path = tmp_path / "cli_alerts.db"
+    log_path = tmp_path / "cli.log"
+    stats_path = tmp_path / "cli_stats.json"
     rc_empty = cli_main(["--alerts", "--db", str(db_path)])
     assert rc_empty == 0
     assert "No stored alerts found" in capsys.readouterr().out
 
     # Run Phase 1 sample.csv (all NORMAL -> still 0 alerts in DB)
-    rc_normal = cli_main([str(ROOT_DIR / "data" / "output" / "packets.csv"), "--db", str(db_path)])
+    rc_normal = cli_main(
+        [
+            str(ROOT_DIR / "data" / "output" / "packets.csv"),
+            "--db",
+            str(db_path),
+            "--log-file",
+            str(log_path),
+            "--stats-file",
+            str(stats_path),
+        ]
+    )
     assert rc_normal == 0
     assert "alerts_saved=0" in capsys.readouterr().out
     assert get_recent_alerts(limit=10, db_path=db_path) == []
+
+
+def test_baseline_flag_and_invalid_chunk_size(tmp_path: Path) -> None:
+    res_base = detect_from_packets_csv(ROOT_DIR / "data" / "output" / "packets.csv", MODELS_DIR, use_advanced=False)
+    assert res_base["mode"] == "baseline"
+    assert res_base["windows_processed"] == 5
+
+    with pytest.raises(ValueError, match="chunk_size must be positive"):
+        detect_from_packets_csv(ROOT_DIR / "data" / "output" / "packets.csv", MODELS_DIR, chunk_size=0)
+
+    with pytest.raises(FileNotFoundError):
+        detect_from_packets_csv(tmp_path / "nonexistent.csv", MODELS_DIR)

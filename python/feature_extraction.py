@@ -61,35 +61,55 @@ def extract_features_from_packets(
     if packets_df.empty:
         return _empty_feature_frame(include_labels=False)
 
-    df = packets_df.copy()
-    df["ts_num"] = pd.to_numeric(df["timestamp"], errors="coerce")
-    df = df.dropna(subset=["ts_num"])
-    if df.empty:
+    ts_raw = pd.to_numeric(packets_df["timestamp"], errors="coerce")
+    valid_mask = ts_raw.notna() & np.isfinite(ts_raw)
+    if not valid_mask.any():
         return _empty_feature_frame(include_labels=False)
 
-    df["window_start"] = np.floor(df["ts_num"] / window_seconds) * window_seconds
-    df["pkt_bytes"] = pd.to_numeric(df["packet_size"], errors="coerce").fillna(0.0).clip(lower=0.0)
-    df["proto_norm"] = df["protocol"].fillna("OTHER").astype(str).str.strip().str.upper()
-    df["tcp_pkts"] = (df["proto_norm"] == "TCP").astype(float)
-    df["udp_pkts"] = (df["proto_norm"] == "UDP").astype(float)
-    df["src_ip_clean"] = df["src_ip"].fillna("").astype(str).str.strip().replace("", np.nan)
-    df["dst_ip_clean"] = df["dst_ip"].fillna("").astype(str).str.strip().replace("", np.nan)
+    ts_arr = ts_raw.loc[valid_mask].to_numpy(dtype=np.float64)
+    window_arr = np.floor(ts_arr / window_seconds) * window_seconds
+    pkt_bytes = (
+        pd.to_numeric(packets_df.loc[valid_mask, "packet_size"], errors="coerce")
+        .fillna(0.0)
+        .clip(lower=0.0)
+        .to_numpy(dtype=np.float64)
+    )
+    proto_norm = packets_df.loc[valid_mask, "protocol"].fillna("OTHER").astype(str).str.strip().str.upper()
+    proto_arr = proto_norm.to_numpy()
+    tcp_arr = (proto_arr == "TCP").astype(np.float64)
+    udp_arr = (proto_arr == "UDP").astype(np.float64)
 
-    dst_port = pd.to_numeric(df["dst_port"], errors="coerce")
-    df["dst_port_clean"] = dst_port.where((dst_port >= 0) & (dst_port <= 65535), np.nan)
+    # Vectorized window aggregation for packet/byte totals
+    unique_windows, inv_idx, pkt_counts = np.unique(window_arr, return_inverse=True, return_counts=True)
+    total_bytes = np.bincount(inv_idx, weights=pkt_bytes, minlength=len(unique_windows))
+    tcp_counts = np.bincount(inv_idx, weights=tcp_arr, minlength=len(unique_windows))
+    udp_counts = np.bincount(inv_idx, weights=udp_arr, minlength=len(unique_windows))
 
-    grouped = df.groupby("window_start", sort=True)
+    dst_port = pd.to_numeric(packets_df.loc[valid_mask, "dst_port"], errors="coerce")
+    dst_port_clean = dst_port.where((dst_port >= 0) & (dst_port <= 65535), np.nan)
+
+    nunique_df = pd.DataFrame(
+        {
+            "win_idx": inv_idx,
+            "src_ip": packets_df.loc[valid_mask, "src_ip"].fillna("").astype(str).str.strip().replace("", np.nan).to_numpy(),
+            "dst_ip": packets_df.loc[valid_mask, "dst_ip"].fillna("").astype(str).str.strip().replace("", np.nan).to_numpy(),
+            "dst_port": dst_port_clean.to_numpy(),
+            "proto": proto_arr,
+        }
+    )
+    grouped_uniq = nunique_df.groupby("win_idx", sort=False)
+
     agg = pd.DataFrame(
         {
-            "window_start": grouped.size().index,
-            "packet_count": grouped.size().to_numpy(dtype=float),
-            "total_bytes": grouped["pkt_bytes"].sum().to_numpy(dtype=float),
-            "tcp_packet_count": grouped["tcp_pkts"].sum().to_numpy(dtype=float),
-            "udp_packet_count": grouped["udp_pkts"].sum().to_numpy(dtype=float),
-            "unique_source_ips": grouped["src_ip_clean"].nunique(dropna=True).to_numpy(dtype=float),
-            "unique_destination_ips": grouped["dst_ip_clean"].nunique(dropna=True).to_numpy(dtype=float),
-            "unique_destination_ports": grouped["dst_port_clean"].nunique(dropna=True).to_numpy(dtype=float),
-            "protocol_diversity": grouped["proto_norm"].nunique(dropna=True).to_numpy(dtype=float),
+            "window_start": unique_windows,
+            "packet_count": pkt_counts.astype(np.float64),
+            "total_bytes": total_bytes.astype(np.float64),
+            "tcp_packet_count": tcp_counts.astype(np.float64),
+            "udp_packet_count": udp_counts.astype(np.float64),
+            "unique_source_ips": grouped_uniq["src_ip"].nunique(dropna=True).reindex(range(len(unique_windows)), fill_value=0).to_numpy(dtype=np.float64),
+            "unique_destination_ips": grouped_uniq["dst_ip"].nunique(dropna=True).reindex(range(len(unique_windows)), fill_value=0).to_numpy(dtype=np.float64),
+            "unique_destination_ports": grouped_uniq["dst_port"].nunique(dropna=True).reindex(range(len(unique_windows)), fill_value=0).to_numpy(dtype=np.float64),
+            "protocol_diversity": grouped_uniq["proto"].nunique(dropna=True).reindex(range(len(unique_windows)), fill_value=0).to_numpy(dtype=np.float64),
         }
     )
 

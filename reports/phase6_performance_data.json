@@ -1,0 +1,117 @@
+{
+  "sustained_streaming_benchmark": {
+    "total_packets": 50000,
+    "windows_processed": 100,
+    "elapsed_ms": 10560.33,
+    "throughput_packets_per_sec": 4734.7,
+    "avg_window_latency_ms": 64.726,
+    "p95_window_latency_ms": 80.337,
+    "peak_window_latency_ms": 582.743,
+    "traced_current_end_mib": 0.63,
+    "traced_peak_mib": 13.57,
+    "process_rss_before_mib": 161.25,
+    "process_rss_after_mib": 178.09,
+    "capture_packets_dropped": 0
+  },
+  "three_layer_simulated_stream": [
+    {
+      "window_start": 1700005000.0,
+      "expected": "BENIGN",
+      "prediction": "NORMAL",
+      "detection_type": "NORMAL",
+      "severity": "NONE",
+      "confidence": 0.1853,
+      "active_layers": []
+    },
+    {
+      "window_start": 1700005001.0,
+      "expected": "BENIGN",
+      "prediction": "NORMAL",
+      "detection_type": "NORMAL",
+      "severity": "NONE",
+      "confidence": 0.1853,
+      "active_layers": []
+    },
+    {
+      "window_start": 1700005002.0,
+      "expected": "BENIGN",
+      "prediction": "NORMAL",
+      "detection_type": "NORMAL",
+      "severity": "NONE",
+      "confidence": 0.1853,
+      "active_layers": []
+    },
+    {
+      "window_start": 1700005003.0,
+      "expected": "BENIGN",
+      "prediction": "NORMAL",
+      "detection_type": "NORMAL",
+      "severity": "NONE",
+      "confidence": 0.1853,
+      "active_layers": []
+    },
+    {
+      "window_start": 1700005004.0,
+      "expected": "L1_SYN_FLOOD",
+      "prediction": "ANOMALOUS",
+      "detection_type": "DOS_FLOOD",
+      "severity": "CRITICAL",
+      "confidence": 0.93,
+      "active_layers": [
+        "L1_FLOW"
+      ]
+    },
+    {
+      "window_start": 1700005005.0,
+      "expected": "L3_SLOW_SCAN",
+      "prediction": "NORMAL",
+      "detection_type": "NORMAL",
+      "severity": "NONE",
+      "confidence": 0.1752,
+      "active_layers": []
+    },
+    {
+      "window_start": 1700005006.0,
+      "expected": "L3_SLOW_SCAN",
+      "prediction": "NORMAL",
+      "detection_type": "NORMAL",
+      "severity": "NONE",
+      "confidence": 0.1752,
+      "active_layers": []
+    },
+    {
+      "window_start": 1700005007.0,
+      "expected": "L3_SLOW_SCAN",
+      "prediction": "ANOMALOUS",
+      "detection_type": "PORT_SCAN",
+      "severity": "MEDIUM",
+      "confidence": 0.88,
+      "active_layers": [
+        "L3_CORRELATION"
+      ]
+    },
+    {
+      "window_start": 1700005008.0,
+      "expected": "L3_SLOW_SCAN",
+      "prediction": "ANOMALOUS",
+      "detection_type": "PORT_SCAN",
+      "severity": "MEDIUM",
+      "confidence": 0.88,
+      "active_layers": [
+        "L3_CORRELATION"
+      ]
+    },
+    {
+      "window_start": 1700005009.0,
+      "expected": "L2_DOS_FLOOD",
+      "prediction": "ANOMALOUS",
+      "detection_type": "DOS_FLOOD",
+      "severity": "CRITICAL",
+      "confidence": 0.96,
+      "active_layers": [
+        "L1_FLOW",
+        "L2_WINDOW"
+      ]
+    }
+  ]
+}

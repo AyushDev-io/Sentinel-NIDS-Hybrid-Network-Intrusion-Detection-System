@@ -16,8 +16,10 @@ def test_compute_classification_metrics() -> None:
     assert m["false_positives"] == 1
     assert m["true_positives"] == 2
     assert m["false_negatives"] == 1
+    assert m["accuracy"] == pytest.approx(4 / 6)
     assert m["precision"] == pytest.approx(2 / 3)
     assert m["recall"] == pytest.approx(2 / 3)
+    assert m["detection_rate"] == pytest.approx(2 / 3)
     assert m["f1_score"] == pytest.approx(2 / 3)
     assert m["false_positive_rate"] == pytest.approx(1 / 3)
     assert m["confusion_matrix"] == [[2, 1], [1, 2]]

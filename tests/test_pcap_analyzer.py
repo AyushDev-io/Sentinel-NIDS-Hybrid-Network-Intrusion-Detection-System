@@ -238,3 +238,48 @@ def test_truncated_eof_and_corrupt_length(tmp_path: Path) -> None:
     res_corrupt = run_analyzer(corrupt, tmp_path / "out_corrupt")
     assert res_corrupt.returncode != 0
     assert "safety limit" in res_corrupt.stderr
+
+
+def _make_tcp_flags(sport: int, dport: int, flags: int) -> bytes:
+    return struct.pack("!HHIIHHHH", sport, dport, 1, 0, (5 << 12) | flags, 65535, 0, 0)
+
+
+def test_cpp_schema_v2_tcp_flags_and_direction(tmp_path: Path) -> None:
+    pcap = tmp_path / "flags_v2.pcap"
+    out_dir = tmp_path / "out_v2"
+    packets = [
+        (1700000000, 1000, make_eth(0x0800, make_ipv4(6, "192.168.1.10", "10.0.0.5", _make_tcp_flags(50000, 80, 0x02)))),  # SYN fwd
+        (1700000000, 2000, make_eth(0x0800, make_ipv4(6, "10.0.0.5", "192.168.1.10", _make_tcp_flags(80, 50000, 0x12)))),  # SYN+ACK bwd
+        (1700000000, 3000, make_eth(0x0800, make_ipv4(6, "192.168.1.10", "10.0.0.5", _make_tcp_flags(50000, 80, 0x19)))),  # FIN+PSH+ACK fwd
+        (1700000001, 1000, make_eth(0x0800, make_ipv4(17, "192.168.1.10", "8.8.8.8", make_udp(53000, 53)))),
+    ]
+    write_pcap(pcap, packets)
+
+    res = subprocess.run(
+        [str(ANALYZER_EXE), str(pcap), str(out_dir), "--schema", "v2"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
+    rows = list(csv.DictReader((out_dir / "packets.csv").open()))
+    assert len(rows) == 4
+    assert rows[0]["syn_flag"] == "1" and rows[0]["ack_flag"] == "0" and rows[0]["direction"] == "fwd"
+    assert rows[1]["syn_flag"] == "1" and rows[1]["ack_flag"] == "1" and rows[1]["direction"] == "bwd"
+    assert rows[2]["fin_flag"] == "1" and rows[2]["psh_flag"] == "1" and rows[2]["ack_flag"] == "1" and rows[2]["direction"] == "fwd"
+    assert rows[3]["tcp_flags"] == "" and rows[3]["direction"] == "fwd"
+
+    # Reject invalid schema name cleanly
+    bad = subprocess.run(
+        [str(ANALYZER_EXE), str(pcap), str(out_dir), "--schema", "v99"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad.returncode != 0
+
+
+def test_cpp_probe_npcap_flag() -> None:
+    res = subprocess.run([str(ANALYZER_EXE), "--probe-npcap"], capture_output=True, text=True, check=False)
+    assert res.returncode in (0, 2)
+    assert "Npcap runtime" in res.stdout

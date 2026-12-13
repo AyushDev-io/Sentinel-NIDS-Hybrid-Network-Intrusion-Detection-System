@@ -27,6 +27,19 @@ DATASET_FILES = {
     },
 }
 
+CICIDS2017_FILES = {
+    "friday_ddos": {
+        "filename": "CICIDS2017_Friday_DDos.csv",
+        "url": "https://huggingface.co/datasets/c01dsnap/CIC-IDS2017/resolve/main/Friday-WorkingHours-Afternoon-DDos.pcap_ISCX.csv",
+        "size": 77_123_859,
+    },
+    "friday_portscan": {
+        "filename": "CICIDS2017_Friday_PortScan.csv",
+        "url": "https://huggingface.co/datasets/c01dsnap/CIC-IDS2017/resolve/main/Friday-WorkingHours-Afternoon-PortScan.pcap_ISCX.csv",
+        "size": 76_906_168,
+    },
+}
+
 # Only load columns required for Phase 1-compatible time-window aggregation and evaluation.
 FLOW_USECOLS = [
     "Source IP",
@@ -52,11 +65,20 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def download_with_resume(url: str, dest: Path, expected_sha256: str, max_retries: int = 3) -> Path:
-    """Download a file with HTTP Range resume support and SHA-256 verification."""
+def download_with_resume(
+    url: str,
+    dest: Path,
+    expected_sha256: str | None = None,
+    max_retries: int = 3,
+    expected_size: int | None = None,
+) -> Path:
+    """Download a file with HTTP Range resume support and SHA-256 or byte-size verification."""
     dest.parent.mkdir(parents=True, exist_ok=True)
-    if dest.exists() and sha256_file(dest) == expected_sha256:
-        return dest
+    if dest.exists():
+        if expected_sha256 is not None and sha256_file(dest) == expected_sha256:
+            return dest
+        if expected_sha256 is None and expected_size is not None and dest.stat().st_size == expected_size:
+            return dest
 
     part = dest.with_suffix(dest.suffix + ".part")
     for attempt in range(1, max_retries + 1):
@@ -74,10 +96,15 @@ def download_with_resume(url: str, dest: Path, expected_sha256: str, max_retries
                         if not chunk:
                             break
                         f.write(chunk)
-            actual = sha256_file(part)
-            if actual != expected_sha256:
+            if expected_sha256 is not None:
+                actual = sha256_file(part)
+                if actual != expected_sha256:
+                    part.unlink(missing_ok=True)
+                    raise ValueError(f"SHA-256 mismatch for {dest.name}: {actual} != {expected_sha256}")
+            elif expected_size is not None and part.stat().st_size != expected_size:
+                actual_size = part.stat().st_size
                 part.unlink(missing_ok=True)
-                raise ValueError(f"SHA-256 mismatch for {dest.name}: {actual} != {expected_sha256}")
+                raise ValueError(f"Size mismatch for {dest.name}: {actual_size} != {expected_size}")
             part.replace(dest)
             return dest
         except Exception:
@@ -93,6 +120,16 @@ def acquire_dataset(raw_dir: Path) -> dict[str, Path]:
     for key, meta in DATASET_FILES.items():
         dest = raw_dir / meta["filename"]
         download_with_resume(meta["url"], dest, meta["sha256"])
+        paths[key] = dest
+    return paths
+
+
+def acquire_cicids2017(raw_dir: Path) -> dict[str, Path]:
+    """Download public CIC-IDS2017 benchmark CSVs into raw_dir for cross-dataset validation."""
+    paths: dict[str, Path] = {}
+    for key, meta in CICIDS2017_FILES.items():
+        dest = raw_dir / meta["filename"]
+        download_with_resume(meta["url"], dest, expected_sha256=None, expected_size=meta["size"])
         paths[key] = dest
     return paths
 

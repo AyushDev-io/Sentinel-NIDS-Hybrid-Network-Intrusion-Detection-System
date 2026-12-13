@@ -91,16 +91,29 @@ TrafficSummary compute_traffic_summary(const PcapReadResult& result) {
 
 bool write_packets_csv(const std::string& output_path,
                        const std::vector<PacketRecord>& packets,
-                       std::string& error_msg) {
+                       std::string& error_msg,
+                       const std::string& schema_version) {
+    if (schema_version != "v1" && schema_version != "v2") {
+        error_msg = "Unsupported CSV schema version '" + schema_version + "' (expected 'v1' or 'v2').";
+        return false;
+    }
+
     std::ofstream out(output_path, std::ios::binary);
     if (!out.is_open()) {
         error_msg = "Failed to open CSV output file: " + output_path;
         return false;
     }
 
-    out << "packet_index,timestamp,packet_size,captured_size,"
-        << "src_ip,dst_ip,src_port,dst_port,protocol,truncated\n";
+    if (schema_version == "v1") {
+        out << "packet_index,timestamp,packet_size,captured_size,"
+            << "src_ip,dst_ip,src_port,dst_port,protocol,truncated\n";
+    } else {
+        out << "packet_index,timestamp,packet_size,captured_size,"
+            << "src_ip,dst_ip,src_port,dst_port,protocol,truncated,"
+            << "tcp_flags,syn_flag,ack_flag,rst_flag,fin_flag,psh_flag,urg_flag,direction\n";
+    }
 
+    std::unordered_set<std::string> fwd_directions;
     out << std::fixed << std::setprecision(6);
     for (const auto& pkt : packets) {
         out << pkt.index << ","
@@ -112,7 +125,36 @@ bool write_packets_csv(const std::string& output_path,
             << (pkt.src_port ? std::to_string(*pkt.src_port) : "") << ","
             << (pkt.dst_port ? std::to_string(*pkt.dst_port) : "") << ","
             << csv_escape(pkt.protocol) << ","
-            << (pkt.truncated ? "true" : "false") << "\n";
+            << (pkt.truncated ? "true" : "false");
+
+        if (schema_version == "v2") {
+            std::string dir = "unknown";
+            if (!pkt.src_ip.empty() && !pkt.dst_ip.empty()) {
+                const std::string ep_a = pkt.src_ip + ":" + (pkt.src_port ? std::to_string(*pkt.src_port) : "0");
+                const std::string ep_b = pkt.dst_ip + ":" + (pkt.dst_port ? std::to_string(*pkt.dst_port) : "0");
+                const std::string fwd_key = ep_a + "->" + ep_b + "|" + pkt.protocol;
+                const std::string rev_key = ep_b + "->" + ep_a + "|" + pkt.protocol;
+                if (fwd_directions.count(fwd_key)) {
+                    dir = "fwd";
+                } else if (fwd_directions.count(rev_key)) {
+                    dir = "bwd";
+                } else {
+                    fwd_directions.insert(fwd_key);
+                    dir = "fwd";
+                }
+            }
+
+            const uint8_t fl = pkt.has_tcp_flags ? pkt.tcp_flags : 0;
+            out << "," << (pkt.has_tcp_flags ? std::to_string(fl) : "")
+                << "," << ((fl & 0x02u) ? 1 : 0)
+                << "," << ((fl & 0x10u) ? 1 : 0)
+                << "," << ((fl & 0x04u) ? 1 : 0)
+                << "," << ((fl & 0x01u) ? 1 : 0)
+                << "," << ((fl & 0x08u) ? 1 : 0)
+                << "," << ((fl & 0x20u) ? 1 : 0)
+                << "," << dir;
+        }
+        out << "\n";
     }
 
     if (!out.good()) {

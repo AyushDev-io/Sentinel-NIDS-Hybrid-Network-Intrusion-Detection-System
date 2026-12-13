@@ -1,0 +1,391 @@
+{
+  "xgboost_available": false,
+  "window_comparison_day1_to_day2": [
+    {
+      "total_samples": 929,
+      "normal_samples": 479,
+      "attack_samples": 450,
+      "true_positives": 69,
+      "true_negatives": 441,
+      "false_positives": 38,
+      "false_negatives": 381,
+      "accuracy": 0.5489773950484392,
+      "precision": 0.6448598130841121,
+      "recall": 0.15333333333333332,
+      "detection_rate": 0.15333333333333332,
+      "f1_score": 0.24775583482944344,
+      "false_positive_rate": 0.07933194154488518,
+      "confusion_matrix": [
+        [
+          441,
+          38
+        ],
+        [
+          381,
+          69
+        ]
+      ],
+      "model_name": "Phase 2 Baseline IsolationForest (v1_window, 13f)"
+    },
+    {
+      "total_samples": 929,
+      "normal_samples": 479,
+      "attack_samples": 450,
+      "true_positives": 69,
+      "true_negatives": 448,
+      "false_positives": 31,
+      "false_negatives": 381,
+      "accuracy": 0.5565123789020452,
+      "precision": 0.69,
+      "recall": 0.15333333333333332,
+      "detection_rate": 0.15333333333333332,
+      "f1_score": 0.2509090909090909,
+      "false_positive_rate": 0.06471816283924843,
+      "confusion_matrix": [
+        [
+          448,
+          31
+        ],
+        [
+          381,
+          69
+        ]
+      ],
+      "model_name": "Phase 4 Hybrid (v1_window + Rules)"
+    },
+    {
+      "total_samples": 929,
+      "normal_samples": 479,
+      "attack_samples": 450,
+      "true_positives": 116,
+      "true_negatives": 428,
+      "false_positives": 51,
+      "false_negatives": 334,
+      "accuracy": 0.5855758880516685,
+      "precision": 0.6946107784431138,
+      "recall": 0.2577777777777778,
+      "detection_rate": 0.2577777777777778,
+      "f1_score": 0.3760129659643436,
+      "false_positive_rate": 0.10647181628392484,
+      "confusion_matrix": [
+        [
+          428,
+          51
+        ],
+        [
+          334,
+          116
+        ]
+      ],
+      "model_name": "Improved IsolationForest (v2_common_window, 26f, cont=0.05)",
+      "train_time_ms": 1292.33,
+      "infer_time_ms": 134.82
+    },
+    {
+      "total_samples": 929,
+      "normal_samples": 479,
+      "attack_samples": 450,
+      "true_positives": 80,
+      "true_negatives": 431,
+      "false_positives": 48,
+      "false_negatives": 370,
+      "accuracy": 0.55005382131324,
+      "precision": 0.625,
+      "recall": 0.17777777777777778,
+      "detection_rate": 0.17777777777777778,
+      "f1_score": 0.2768166089965398,
+      "false_positive_rate": 0.10020876826722339,
+      "confusion_matrix": [
+        [
+          431,
+          48
+        ],
+        [
+          370,
+          80
+        ]
+      ],
+      "model_name": "Improved IsolationForest (v2_window_rich, 35f, cont=0.05)",
+      "train_time_ms": 1282.02,
+      "infer_time_ms": 136.58
+    },
+    {
+      "total_samples": 929,
+      "normal_samples": 479,
+      "attack_samples": 450,
+      "true_positives": 305,
+      "true_negatives": 421,
+      "false_positives": 58,
+      "false_negatives": 145,
+      "accuracy": 0.7814854682454252,
+      "precision": 0.8402203856749312,
+      "recall": 0.6777777777777778,
+      "detection_rate": 0.6777777777777778,
+      "f1_score": 0.7503075030750308,
+      "false_positive_rate": 0.12108559498956159,
+      "confusion_matrix": [
+        [
+          421,
+          58
+        ],
+        [
+          145,
+          305
+        ]
+      ],
+      "model_name": "RandomForest (v2_common_window, 26f)",
+      "train_time_ms": 1281.7,
+      "infer_time_ms": 185.68
+    },
+    {
+      "total_samples": 929,
+      "normal_samples": 479,
+      "attack_samples": 450,
+      "true_positives": 371,
+      "true_negatives": 414,
+      "false_positives": 65,
+      "false_negatives": 79,
+      "accuracy": 0.844994617868676,
+      "precision": 0.8509174311926605,
+      "recall": 0.8244444444444444,
+      "detection_rate": 0.8244444444444444,
+      "f1_score": 0.837471783295711,
+      "false_positive_rate": 0.13569937369519833,
+      "confusion_matrix": [
+        [
+          414,
+          65
+        ],
+        [
+          79,
+          371
+        ]
+      ],
+      "model_name": "RandomForest (v2_window_rich, 35f)",
+      "train_time_ms": 1304.77,
+      "infer_time_ms": 184.49
+    },
+    {
+      "total_samples": 929,
+      "normal_samples": 479,
+      "attack_samples": 450,
+      "true_positives": 334,
+      "true_negatives": 378,
+      "false_positives": 101,
+      "false_negatives": 116,
+      "accuracy": 0.7664155005382132,
+      "precision": 0.767816091954023,
+      "recall": 0.7422222222222222,
+      "detection_rate": 0.7422222222222222,
+      "f1_score": 0.7548022598870057,
+      "false_positive_rate": 0.21085594989561587,
+      "confusion_matrix": [
+        [
+          378,
+          101
+        ],
+        [
+          116,
+          334
+        ]
+      ],
+      "model_name": "GradientBoosting (v2_common_window, 26f)",
+      "train_time_ms": 1856.74,
+      "infer_time_ms": 7.79
+    },
+    {
+      "total_samples": 929,
+      "normal_samples": 479,
+      "attack_samples": 450,
+      "true_positives": 322,
+      "true_negatives": 407,
+      "false_positives": 72,
+      "false_negatives": 128,
+      "accuracy": 0.7847147470398278,
+      "precision": 0.817258883248731,
+      "recall": 0.7155555555555555,
+      "detection_rate": 0.7155555555555555,
+      "f1_score": 0.7630331753554502,
+      "false_positive_rate": 0.15031315240083507,
+      "confusion_matrix": [
+        [
+          407,
+          72
+        ],
+        [
+          128,
+          322
+        ]
+      ],
+      "model_name": "HistGradientBoosting (v2_common_window, 26f)",
+      "train_time_ms": 1027.77,
+      "infer_time_ms": 14.87
+    },
+    {
+      "total_samples": 929,
+      "normal_samples": 479,
+      "attack_samples": 450,
+      "true_positives": 374,
+      "true_negatives": 411,
+      "false_positives": 68,
+      "false_negatives": 76,
+      "accuracy": 0.844994617868676,
+      "precision": 0.8461538461538461,
+      "recall": 0.8311111111111111,
+      "detection_rate": 0.8311111111111111,
+      "f1_score": 0.8385650224215246,
+      "false_positive_rate": 0.1419624217118998,
+      "confusion_matrix": [
+        [
+          411,
+          68
+        ],
+        [
+          76,
+          374
+        ]
+      ],
+      "model_name": "HistGradientBoosting (v2_window_rich, 35f)",
+      "train_time_ms": 806.98,
+      "infer_time_ms": 14.15
+    },
+    {
+      "total_samples": 929,
+      "normal_samples": 479,
+      "attack_samples": 450,
+      "true_positives": 279,
+      "true_negatives": 437,
+      "false_positives": 42,
+      "false_negatives": 171,
+      "accuracy": 0.7707212055974165,
+      "precision": 0.8691588785046729,
+      "recall": 0.62,
+      "detection_rate": 0.62,
+      "f1_score": 0.7237354085603113,
+      "false_positive_rate": 0.08768267223382047,
+      "confusion_matrix": [
+        [
+          437,
+          42
+        ],
+        [
+          171,
+          279
+        ]
+      ],
+      "model_name": "Phase 5 Adaptive Hybrid Ensemble (v2_common_window, 26f)"
+    },
+    {
+      "total_samples": 929,
+      "normal_samples": 479,
+      "attack_samples": 450,
+      "true_positives": 313,
+      "true_negatives": 446,
+      "false_positives": 33,
+      "false_negatives": 137,
+      "accuracy": 0.8170075349838536,
+      "precision": 0.9046242774566474,
+      "recall": 0.6955555555555556,
+      "detection_rate": 0.6955555555555556,
+      "f1_score": 0.7864321608040201,
+      "false_positive_rate": 0.06889352818371608,
+      "confusion_matrix": [
+        [
+          446,
+          33
+        ],
+        [
+          137,
+          313
+        ]
+      ],
+      "model_name": "Phase 5 Adaptive Hybrid Ensemble (v2_window_rich, 35f)"
+    }
+  ],
+  "flow_comparison_day1_to_day2": [
+    {
+      "total_samples": 191694,
+      "normal_samples": 4734,
+      "attack_samples": 186960,
+      "true_positives": 141528,
+      "true_negatives": 4466,
+      "false_positives": 268,
+      "false_negatives": 45432,
+      "accuracy": 0.7615992154162363,
+      "precision": 0.9981099607887387,
+      "recall": 0.7569961489088575,
+      "detection_rate": 0.7569961489088575,
+      "f1_score": 0.8609911301999051,
+      "false_positive_rate": 0.05661174482467258,
+      "confusion_matrix": [
+        [
+          4466,
+          268
+        ],
+        [
+          45432,
+          141528
+        ]
+      ],
+      "model_name": "IsolationForest (v2_flow_rich, 28f, benign-only)",
+      "train_time_ms": 1067.52,
+      "infer_time_ms": 5217.38
+    },
+    {
+      "total_samples": 191694,
+      "normal_samples": 4734,
+      "attack_samples": 186960,
+      "true_positives": 2279,
+      "true_negatives": 4720,
+      "false_positives": 14,
+      "false_negatives": 184681,
+      "accuracy": 0.03651131490813484,
+      "precision": 0.9938944614042738,
+      "recall": 0.01218977321352161,
+      "detection_rate": 0.01218977321352161,
+      "f1_score": 0.02408416247034393,
+      "false_positive_rate": 0.002957329953527672,
+      "confusion_matrix": [
+        [
+          4720,
+          14
+        ],
+        [
+          184681,
+          2279
+        ]
+      ],
+      "model_name": "RandomForest (v2_flow_rich, 28f)",
+      "train_time_ms": 1704.32,
+      "infer_time_ms": 565.99
+    },
+    {
+      "total_samples": 191694,
+      "normal_samples": 4734,
+      "attack_samples": 186960,
+      "true_positives": 173294,
+      "true_negatives": 4725,
+      "false_positives": 9,
+      "false_negatives": 13666,
+      "accuracy": 0.9286623472826484,
+      "precision": 0.999948067834948,
+      "recall": 0.9269041506204536,
+      "detection_rate": 0.9269041506204536,
+      "f1_score": 0.962041619594574,
+      "false_positive_rate": 0.0019011406844106464,
+      "confusion_matrix": [
+        [
+          4725,
+          9
+        ],
+        [
+          13666,
+          173294
+        ]
+      ],
+      "model_name": "HistGradientBoosting (v2_flow_rich, 28f)",
+      "train_time_ms": 1586.58,
+      "infer_time_ms": 669.84
+    }
+  ]
+}

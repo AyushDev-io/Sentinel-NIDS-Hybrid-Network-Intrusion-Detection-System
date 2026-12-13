@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 
 import joblib
+import numpy as np
 import pandas as pd
 
 try:
@@ -16,16 +17,34 @@ except ModuleNotFoundError:
     from feature_extraction import extract_features_from_packets
     from train import prepare_feature_matrix
 
+_ARTIFACT_CACHE: dict[tuple[str, int, int, int], tuple[object, object, dict]] = {}
 
-def load_model_artifacts(models_dir: Path) -> tuple[object, object, dict]:
-    """Load saved preprocessor, IsolationForest model, and metadata JSON."""
+
+def clear_artifact_cache() -> None:
+    """Clear the in-process model/preprocessor artifact cache."""
+    _ARTIFACT_CACHE.clear()
+
+
+def load_model_artifacts(models_dir: Path, use_cache: bool = True) -> tuple[object, object, dict]:
+    """Load saved preprocessor, IsolationForest model, and metadata JSON (cached by mtime)."""
     meta_path = models_dir / "model_metadata.json"
     preproc_path = models_dir / "feature_preprocessor.joblib"
     model_path = models_dir / "isolation_forest.joblib"
 
+    cache_key = (
+        str(models_dir.resolve()),
+        meta_path.stat().st_mtime_ns,
+        preproc_path.stat().st_mtime_ns,
+        model_path.stat().st_mtime_ns,
+    )
+    if use_cache and cache_key in _ARTIFACT_CACHE:
+        return _ARTIFACT_CACHE[cache_key]
+
     metadata = json.loads(meta_path.read_text(encoding="utf-8"))
     preprocessor = joblib.load(preproc_path)
     model = joblib.load(model_path)
+    if use_cache:
+        _ARTIFACT_CACHE[cache_key] = (preprocessor, model, metadata)
     return preprocessor, model, metadata
 
 
@@ -51,7 +70,7 @@ def predict_windows(
     out = features_df.copy()
     out["anomaly_score"] = scores
     out["predicted_is_attack"] = is_anom
-    out["prediction"] = ["ANOMALOUS" if flag == 1 else "NORMAL" for flag in is_anom]
+    out["prediction"] = np.where(is_anom == 1, "ANOMALOUS", "NORMAL")
     return out
 
 

@@ -9,4 +9,8 @@ data/raw/*.csv
 data/raw/*.zip
 data/processed/*
 data/alerts.db
+logs/
+reports/live_status.json
+reports/monitoring_stats.json
 models/*.joblib
+models/**/*.joblib

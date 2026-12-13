@@ -1,0 +1,278 @@
+{
+  "cicids2017_files": {
+    "friday_ddos": {
+      "path": "C:\\Users\\AYUSH\\Desktop\\New folder (4)\\data\\raw\\CICIDS2017_Friday_DDos.csv",
+      "size": 77123859,
+      "sha256": "6ff1580f5f81c0ae28a26f7631721018577f5f7c5e0feac28b795fcfe7b411ee",
+      "rows": 225745,
+      "labels": {
+        "DDoS": 128027,
+        "BENIGN": 97718
+      }
+    },
+    "friday_portscan": {
+      "path": "C:\\Users\\AYUSH\\Desktop\\New folder (4)\\data\\raw\\CICIDS2017_Friday_PortScan.csv",
+      "size": 76906168,
+      "sha256": "ca1824c51bfbb7b3c72290a11be04366ba8815878c6a1cc5c44cb1cee269e99b",
+      "rows": 286467,
+      "labels": {
+        "PortScan": 158930,
+        "BENIGN": 127537
+      }
+    }
+  },
+  "train_cicddos2019_test_cicids2017": {
+    "HistGradientBoosting_on_Friday_DDoS": {
+      "total_samples": 225745,
+      "normal_samples": 97718,
+      "attack_samples": 128027,
+      "true_positives": 38728,
+      "true_negatives": 83945,
+      "false_positives": 13773,
+      "false_negatives": 89299,
+      "accuracy": 0.5434140291036347,
+      "precision": 0.7376621397687663,
+      "recall": 0.30249869168222326,
+      "detection_rate": 0.30249869168222326,
+      "f1_score": 0.4290525569440752,
+      "false_positive_rate": 0.1409463967743916,
+      "confusion_matrix": [
+        [
+          83945,
+          13773
+        ],
+        [
+          89299,
+          38728
+        ]
+      ]
+    },
+    "HistGradientBoosting_on_Friday_PortScan": {
+      "total_samples": 286467,
+      "normal_samples": 127537,
+      "attack_samples": 158930,
+      "true_positives": 7,
+      "true_negatives": 98744,
+      "false_positives": 28793,
+      "false_negatives": 158923,
+      "accuracy": 0.34472033427934107,
+      "precision": 0.00024305555555555555,
+      "recall": 4.404454791417605e-05,
+      "detection_rate": 4.404454791417605e-05,
+      "f1_score": 7.457518776966921e-05,
+      "false_positive_rate": 0.22576193575197787,
+      "confusion_matrix": [
+        [
+          98744,
+          28793
+        ],
+        [
+          158923,
+          7
+        ]
+      ]
+    },
+    "IsolationForest_on_Friday_DDoS": {
+      "total_samples": 225745,
+      "normal_samples": 97718,
+      "attack_samples": 128027,
+      "true_positives": 81434,
+      "true_negatives": 75579,
+      "false_positives": 22139,
+      "false_negatives": 46593,
+      "accuracy": 0.6955325699351038,
+      "precision": 0.7862473810742182,
+      "recall": 0.6360689542049723,
+      "detection_rate": 0.6360689542049723,
+      "f1_score": 0.7032297063903281,
+      "false_positive_rate": 0.22656010151660902,
+      "confusion_matrix": [
+        [
+          75579,
+          22139
+        ],
+        [
+          46593,
+          81434
+        ]
+      ]
+    },
+    "IsolationForest_on_Friday_PortScan": {
+      "total_samples": 286467,
+      "normal_samples": 127537,
+      "attack_samples": 158930,
+      "true_positives": 123,
+      "true_negatives": 119367,
+      "false_positives": 8170,
+      "false_negatives": 158807,
+      "accuracy": 0.41711610761448964,
+      "precision": 0.014831785843482456,
+      "recall": 0.0007739256276348078,
+      "detection_rate": 0.0007739256276348078,
+      "f1_score": 0.001471089503238191,
+      "false_positive_rate": 0.06405984145777303,
+      "confusion_matrix": [
+        [
+          119367,
+          8170
+        ],
+        [
+          158807,
+          123
+        ]
+      ]
+    }
+  },
+  "train_cicids2017_test_cicddos2019": {
+    "HistGradientBoosting_on_Day2_Portmap": {
+      "total_samples": 191694,
+      "normal_samples": 4734,
+      "attack_samples": 186960,
+      "true_positives": 5,
+      "true_negatives": 4727,
+      "false_positives": 7,
+      "false_negatives": 186955,
+      "accuracy": 0.024685175331517942,
+      "precision": 0.4166666666666667,
+      "recall": 2.6743688489516474e-05,
+      "detection_rate": 2.6743688489516474e-05,
+      "f1_score": 5.348394411997518e-05,
+      "false_positive_rate": 0.001478664976763836,
+      "confusion_matrix": [
+        [
+          4727,
+          7
+        ],
+        [
+          186955,
+          5
+        ]
+      ]
+    },
+    "HistGradientBoosting_on_Day1_UDPLag": {
+      "total_samples": 370605,
+      "normal_samples": 3705,
+      "attack_samples": 366900,
+      "true_positives": 0,
+      "true_negatives": 3704,
+      "false_positives": 1,
+      "false_negatives": 366900,
+      "accuracy": 0.009994468504202587,
+      "precision": 0.0,
+      "recall": 0.0,
+      "detection_rate": 0.0,
+      "f1_score": 0.0,
+      "false_positive_rate": 0.0002699055330634278,
+      "confusion_matrix": [
+        [
+          3704,
+          1
+        ],
+        [
+          366900,
+          0
+        ]
+      ]
+    },
+    "IsolationForest_on_Day2_Portmap": {
+      "total_samples": 191694,
+      "normal_samples": 4734,
+      "attack_samples": 186960,
+      "true_positives": 153880,
+      "true_negatives": 4615,
+      "false_positives": 119,
+      "false_negatives": 33080,
+      "accuracy": 0.826812524126994,
+      "precision": 0.9992272677095306,
+      "recall": 0.823063756953359,
+      "detection_rate": 0.823063756953359,
+      "f1_score": 0.9026305215583106,
+      "false_positive_rate": 0.025137304604985214,
+      "confusion_matrix": [
+        [
+          4615,
+          119
+        ],
+        [
+          33080,
+          153880
+        ]
+      ]
+    },
+    "IsolationForest_on_Day1_UDPLag": {
+      "total_samples": 370605,
+      "normal_samples": 3705,
+      "attack_samples": 366900,
+      "true_positives": 25660,
+      "true_negatives": 3612,
+      "false_positives": 93,
+      "false_negatives": 341240,
+      "accuracy": 0.07898436340578244,
+      "precision": 0.9963887702403603,
+      "recall": 0.0699373126192423,
+      "detection_rate": 0.0699373126192423,
+      "f1_score": 0.130700644080142,
+      "false_positive_rate": 0.025101214574898785,
+      "confusion_matrix": [
+        [
+          3612,
+          93
+        ],
+        [
+          341240,
+          25660
+        ]
+      ]
+    }
+  },
+  "protocol_specific_day2_portmap_flow": {
+    "TCP": {
+      "total_flows": 3357,
+      "attack_flows": 534,
+      "attack_recall": 0.5823970037453183,
+      "benign_flows": 2823,
+      "benign_fpr": 0.004605030109812256
+    },
+    "UDP": {
+      "total_flows": 188253,
+      "attack_flows": 186405,
+      "attack_recall": 0.8755559131997532,
+      "benign_flows": 1848,
+      "benign_fpr": 0.0010822510822510823
+    },
+    "Proto_0": {
+      "total_flows": 84,
+      "attack_flows": 21,
+      "attack_recall": 0.0,
+      "benign_flows": 63,
+      "benign_fpr": 0.0
+    }
+  },
+  "low_rate_window_evaluation_day2": {
+    "low_rate_windows_le_20_pkts": 300,
+    "low_rate_detected": 203,
+    "low_rate_recall": 0.6766666666666666,
+    "high_rate_windows_gt_20_pkts": 150,
+    "high_rate_detected": 110,
+    "high_rate_recall": 0.7333333333333333
+  },
+  "benign_traffic_evaluation": {
+    "cicids2017_total_benign_flows": 225255,
+    "cicddos2019_hgb_fpr_on_cicids2017_benign": 0.18896805842267653,
+    "cicddos2019_iforest_fpr_on_cicids2017_benign": 0.13455417193846975
+  },
+  "reverse_cicids2017_hgb_by_cicddos2019_day1_label": {
+    "BENIGN": {
+      "flows": 3705,
+      "recall": 0.0002699055330634278
+    },
+    "UDP-lag": {
+      "flows": 366461,
+      "recall": 0.0
+    },
+    "WebDDoS": {
+      "flows": 439,
+      "recall": 0.0
+    }
+  }
+}

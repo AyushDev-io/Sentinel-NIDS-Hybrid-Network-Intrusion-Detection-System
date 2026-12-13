@@ -48,6 +48,10 @@ void parse_transport(uint8_t ip_proto, const uint8_t* data, size_t len, PacketRe
                 rec.src_port = be_u16(data);
                 rec.dst_port = be_u16(data + 2);
             }
+            if (len >= 14) {
+                rec.tcp_flags = static_cast<uint8_t>(data[13] & 0x3Fu);
+                rec.has_tcp_flags = true;
+            }
             if (len < 20) rec.truncated = true;
             break;
         case 17:  // UDP
