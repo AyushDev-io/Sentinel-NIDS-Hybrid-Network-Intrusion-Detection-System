@@ -14,7 +14,7 @@ from python.preprocessing import clean_flow_dataframe
 ROOT_DIR = Path(__file__).resolve().parent.parent
 
 
-def test_packet_feature_extraction_on_phase1_output() -> None:
+def test_packet_feature_extraction_on_sample_output() -> None:
     packets_csv = ROOT_DIR / "data" / "output" / "packets.csv"
     df = pd.read_csv(packets_csv)
     feats = extract_features_from_packets(df, window_seconds=1.0)

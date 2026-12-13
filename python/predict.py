@@ -11,9 +11,11 @@ import numpy as np
 import pandas as pd
 
 try:
+    from python.common import sha256_file
     from python.feature_extraction import extract_features_from_packets
     from python.train import prepare_feature_matrix
 except ModuleNotFoundError:
+    from common import sha256_file
     from feature_extraction import extract_features_from_packets
     from train import prepare_feature_matrix
 
@@ -23,6 +25,21 @@ _ARTIFACT_CACHE: dict[tuple[str, int, int, int], tuple[object, object, dict]] = 
 def clear_artifact_cache() -> None:
     """Clear the in-process model/preprocessor artifact cache."""
     _ARTIFACT_CACHE.clear()
+
+
+def verify_model_artifacts_integrity(models_dir: Path, metadata: dict) -> None:
+    """Verify SHA-256 checksums of .joblib artifacts when recorded in metadata."""
+    expected_hashes = metadata.get("artifacts_sha256")
+    if not isinstance(expected_hashes, dict):
+        return
+    for key, filename in (("preprocessor", "feature_preprocessor.joblib"), ("model", "isolation_forest.joblib")):
+        expected = expected_hashes.get(key)
+        if expected:
+            actual = sha256_file(models_dir / filename)
+            if actual != expected:
+                raise ValueError(
+                    f"Model artifact integrity check failed for {filename}: {actual} != {expected}"
+                )
 
 
 def load_model_artifacts(models_dir: Path, use_cache: bool = True) -> tuple[object, object, dict]:
@@ -41,6 +58,7 @@ def load_model_artifacts(models_dir: Path, use_cache: bool = True) -> tuple[obje
         return _ARTIFACT_CACHE[cache_key]
 
     metadata = json.loads(meta_path.read_text(encoding="utf-8"))
+    verify_model_artifacts_integrity(models_dir, metadata)
     preprocessor = joblib.load(preproc_path)
     model = joblib.load(model_path)
     if use_cache:
@@ -75,7 +93,7 @@ def predict_windows(
 
 
 def predict_from_input_csv(csv_path: Path, models_dir: Path) -> pd.DataFrame:
-    """Predict on either pre-extracted feature CSV or Phase 1 packet-level packets.csv."""
+    """Predict on either pre-extracted feature CSV or packet-level packets.csv."""
     df = pd.read_csv(csv_path)
     preprocessor, model, metadata = load_model_artifacts(models_dir)
     threshold = float(metadata["hyperparameters"]["anomaly_score_threshold"])

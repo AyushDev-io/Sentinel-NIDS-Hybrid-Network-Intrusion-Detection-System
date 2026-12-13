@@ -1,4 +1,4 @@
-"""Common fixed-window feature extraction for Phase 1 packets.csv and CIC flow CSVs."""
+"""Common fixed-window feature extraction for packet-level CSVs and CIC flow CSVs."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import pandas as pd
 
 DEFAULT_WINDOW_SECONDS = 1.0
 
-# Exact feature columns consumed by preprocessing/ML in Phase 2 and Phase 3.
+# Exact feature columns consumed by preprocessing and Isolation Forest ML.
 FEATURE_COLUMNS = [
     "packet_count",
     "total_bytes",
@@ -55,7 +55,7 @@ def extract_features_from_packets(
     packets_df: pd.DataFrame,
     window_seconds: float = DEFAULT_WINDOW_SECONDS,
 ) -> pd.DataFrame:
-    """Aggregate Phase 1 packet-level records (packets.csv) into fixed time windows."""
+    """Aggregate packet-level records (packets.csv) into fixed time windows."""
     if window_seconds <= 0:
         raise ValueError("window_seconds must be positive.")
     if packets_df.empty:
@@ -123,7 +123,7 @@ def extract_features_from_flows(
 ) -> pd.DataFrame:
     """
     Adapter that aggregates CIC-DDoS2019 flow records into fixed time windows
-    matching the Phase 1 packet-window feature schema.
+    matching the packet-window feature schema.
 
     Note: Flow-level packet/byte totals are attributed to the flow's Timestamp bucket,
     and CICFlowMeter byte totals reflect payload bytes rather than wire frame bytes.
@@ -175,6 +175,7 @@ def extract_features_from_flows(
     df["_label_str"] = df["Label"].astype(str).str.strip() if "Label" in df.columns else "BENIGN"
 
     grouped = df.groupby("window_start", sort=True)
+    atk_sum = grouped["_attack"].sum()
     agg = pd.DataFrame(
         {
             "window_start": grouped.size().index,
@@ -186,8 +187,8 @@ def extract_features_from_flows(
             "unique_destination_ips": grouped["dst_ip_clean"].nunique(dropna=True).to_numpy(dtype=float),
             "unique_destination_ports": grouped["dst_port_clean"].nunique(dropna=True).to_numpy(dtype=float),
             "protocol_diversity": grouped["proto_tag"].nunique(dropna=True).to_numpy(dtype=float),
-            "attack_flow_count": grouped["_attack"].sum().to_numpy(dtype=int),
-            "is_attack": (grouped["_attack"].sum() > 0).to_numpy(dtype=int),
+            "attack_flow_count": atk_sum.to_numpy(dtype=int),
+            "is_attack": (atk_sum > 0).to_numpy(dtype=int),
             "window_label": grouped["_label_str"].agg(
                 lambda s: "BENIGN" if (s == "BENIGN").all() else ",".join(sorted(set(s) - {"BENIGN"}))
             ).to_numpy(),

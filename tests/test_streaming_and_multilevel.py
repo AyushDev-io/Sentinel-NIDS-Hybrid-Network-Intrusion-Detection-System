@@ -1,6 +1,4 @@
 import json
-import socket
-import struct
 import threading
 import urllib.request
 from pathlib import Path
@@ -8,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from python.alert_storage import get_recent_alerts
+from python.common import build_eth_ipv4_tcp, build_eth_ipv4_udp, write_pcap
 from python.dashboard import create_dashboard_server
 from python.live_capture import (
     CapturedPacket,
@@ -29,33 +28,10 @@ from python.reliability import (
     SourceReputationTracker,
     get_system_resource_usage,
 )
-from python.streaming_pipeline import StreamingDetectionRunner, StreamingWindowBuffer
+from python.streaming_pipeline import StreamingWindowBuffer
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 MODELS_DIR = ROOT_DIR / "models"
-
-
-def _write_test_pcap(path: Path, pkts: list[tuple[int, int, bytes]]) -> Path:
-    with path.open("wb") as f:
-        f.write(struct.pack("<IHHIIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1))
-        for ts_sec, ts_sub, frame in pkts:
-            f.write(struct.pack("<IIII", ts_sec, ts_sub, len(frame), len(frame)))
-            f.write(frame)
-    return path
-
-
-def _eth_ipv4_tcp(src: str, dst: str, sport: int, dport: int, flags: int = 0x10, payload: int = 20) -> bytes:
-    eth = b"\x00" * 12 + struct.pack("!H", 0x0800)
-    tcp = struct.pack("!HHIIHHHH", sport, dport, 1, 0, (5 << 12) | flags, 65535, 0, 0) + (b"X" * payload)
-    ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(tcp), 1, 0, 64, 6, 0, socket.inet_aton(src), socket.inet_aton(dst))
-    return eth + ip + tcp
-
-
-def _eth_ipv4_udp(src: str, dst: str, sport: int, dport: int, payload: int = 500) -> bytes:
-    eth = b"\x00" * 12 + struct.pack("!H", 0x0800)
-    udp = struct.pack("!HHHH", sport, dport, 8 + payload, 0) + (b"U" * payload)
-    ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(udp), 1, 0, 64, 17, 0, socket.inet_aton(src), socket.inet_aton(dst))
-    return eth + ip + udp
 
 
 def test_live_capture_probe_queue_cap_and_interruption_recovery(tmp_path: Path) -> None:
@@ -65,11 +41,11 @@ def test_live_capture_probe_queue_cap_and_interruption_recovery(tmp_path: Path) 
     assert len(caps["interfaces"]) >= 1
 
     # Bounded queue drops oldest packets rather than growing unbounded
-    frame = _eth_ipv4_tcp("192.168.1.10", "10.0.0.5", 40000, 443, flags=0x02)
+    frame = build_eth_ipv4_tcp("192.168.1.10", "10.0.0.5", 40000, 443, flags=0x02, payload_byte=b"X")
     parsed = parse_raw_packet(frame, 1700000000.5)
     assert parsed.protocol == "TCP" and parsed.syn_flag == 1 and parsed.ack_flag == 0
 
-    pcap_path = _write_test_pcap(tmp_path / "burst.pcap", [(1700000000, i * 100, frame) for i in range(50)])
+    pcap_path = write_pcap(tmp_path / "burst.pcap", [(1700000000, i * 100, frame) for i in range(50)])
     src = PcapReplayStreamSource(pcap_path, max_queue_size=10, simulate_transient_error_once=True)
     src.start()
     src.stop(join_timeout=3.0)
@@ -214,10 +190,10 @@ def test_reliability_reputation_and_suppression() -> None:
 def test_streaming_runner_dashboard_and_cli_live_fallback(tmp_path: Path) -> None:
     # Build synthetic attack + benign pcap
     pcap_path = tmp_path / "stream_demo.pcap"
-    pkts = [(1700001000, 1000, _eth_ipv4_tcp("192.168.1.10", "10.0.0.5", 45000, 443, flags=0x10))]
-    flood = _eth_ipv4_udp("192.168.1.50", "10.0.0.99", 12345, 53, payload=500)
+    pkts = [(1700001000, 1000, build_eth_ipv4_tcp("192.168.1.10", "10.0.0.5", 45000, 443, flags=0x10, payload_byte=b"X"))]
+    flood = build_eth_ipv4_udp("192.168.1.50", "10.0.0.99", 12345, 53, payload=500)
     pkts.extend((1700001002, i * 400, flood) for i in range(1500))
-    _write_test_pcap(pcap_path, pkts)
+    write_pcap(pcap_path, pkts)
 
     db_path = tmp_path / "alerts.db"
     log_path = tmp_path / "nids.log"
@@ -255,6 +231,9 @@ def test_streaming_runner_dashboard_and_cli_live_fallback(tmp_path: Path) -> Non
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as r:
             assert r.status == 200
+            assert r.headers.get("X-Content-Type-Options") == "nosniff"
+            assert r.headers.get("X-Frame-Options") == "DENY"
+            assert "default-src 'self'" in (r.headers.get("Content-Security-Policy") or "")
             assert b"AI-Driven NIDS" in r.read()
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/status", timeout=5) as r:
             st = json.loads(r.read().decode("utf-8"))
@@ -268,3 +247,55 @@ def test_streaming_runner_dashboard_and_cli_live_fallback(tmp_path: Path) -> Non
         server.shutdown()
         server.server_close()
         t.join(timeout=2.0)
+
+
+def test_security_hardening_and_fp_fixes(tmp_path: Path) -> None:
+    from python.predict import clear_artifact_cache, load_model_artifacts
+    from python.train import train_isolation_forest
+
+    # 1. Non-loopback dashboard bind rejected by default
+    with pytest.raises(ValueError, match="Refusing non-loopback"):
+        create_dashboard_server(
+            host="0.0.0.0",
+            port=0,
+            db_path=tmp_path / "a.db",
+            stats_path=tmp_path / "s.json",
+            status_path=tmp_path / "st.json",
+        )
+
+    # 2. Invalid CLI numeric bounds rejected cleanly
+    assert cli_main(["--port", "70000", "--dashboard", "--log-file", str(tmp_path / "l.log"), "--stats-file", str(tmp_path / "st.json")]) == 1
+    assert cli_main(["--window-seconds", "-1", "--live", "--log-file", str(tmp_path / "l.log"), "--stats-file", str(tmp_path / "st.json")]) == 1
+
+    # 3. Normal short-lived TCP open (SYN) + close (FIN+ACK) in 1s must NOT trigger L1 SYN+FIN combo
+    ml = MultiLevelDetector(MODELS_DIR)
+    buf = StreamingWindowBuffer(window_seconds=1.0, lateness_watermark_seconds=0.0)
+    for idx in range(3):
+        sp = 46000 + idx
+        buf.ingest_packet(CapturedPacket(500.01 + idx * 0.1, 60, 60, "192.168.1.50", "10.0.0.10", sp, 443, "TCP", syn_flag=1))
+        buf.ingest_packet(CapturedPacket(500.02 + idx * 0.1, 60, 60, "10.0.0.10", "192.168.1.50", 443, sp, "TCP", syn_flag=1, ack_flag=1))
+        buf.ingest_packet(CapturedPacket(500.03 + idx * 0.1, 60, 60, "192.168.1.50", "10.0.0.10", sp, 443, "TCP", fin_flag=1, ack_flag=1))
+    wins = buf.flush_ready(force=True)
+    assert len(wins) == 1
+    res = ml.process_window(wins[0])
+    assert res["prediction"] == "NORMAL"
+
+    # 4. Model artifact SHA-256 verification detects tampering
+    import pandas as pd
+    from python.feature_extraction import FEATURE_COLUMNS
+
+    train_csv = tmp_path / "tr.csv"
+    rows = [{c: 1.0 + (i % 4), "window_start": float(100 + i), "is_attack": 0} for i in range(25) for c in [FEATURE_COLUMNS[0]]]
+    # Build full feature rows properly
+    full_rows = [{**{c: float(10 + (i % 5)) for c in FEATURE_COLUMNS}, "window_start": float(100 + i), "is_attack": 0} for i in range(25)]
+    pd.DataFrame(full_rows).to_csv(train_csv, index=False)
+    m_dir = tmp_path / "signed_models"
+    meta = train_isolation_forest(train_csv, m_dir)
+    assert "artifacts_sha256" in meta
+    clear_artifact_cache()
+    load_model_artifacts(m_dir, use_cache=False)
+
+    # Tamper with model file
+    (m_dir / "isolation_forest.joblib").write_bytes(b"corrupted")
+    with pytest.raises(ValueError, match="integrity check failed"):
+        load_model_artifacts(m_dir, use_cache=False)

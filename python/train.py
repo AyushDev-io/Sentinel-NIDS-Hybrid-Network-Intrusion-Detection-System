@@ -1,4 +1,4 @@
-"""Train the Phase 2 Isolation Forest model on benign traffic windows only."""
+"""Train the Isolation Forest model on benign traffic windows only."""
 
 from __future__ import annotations
 
@@ -15,8 +15,10 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
 try:
+    from python.common import sha256_file
     from python.feature_extraction import DEFAULT_WINDOW_SECONDS, FEATURE_COLUMNS
 except ModuleNotFoundError:
+    from common import sha256_file
     from feature_extraction import DEFAULT_WINDOW_SECONDS, FEATURE_COLUMNS
 
 MODEL_HYPERPARAMS = {
@@ -99,6 +101,10 @@ def train_isolation_forest(
         "artifacts": {
             "preprocessor": preproc_path.name,
             "model": model_path.name,
+        },
+        "artifacts_sha256": {
+            "preprocessor": sha256_file(preproc_path),
+            "model": sha256_file(model_path),
         },
     }
     meta_path.write_text(json.dumps(metadata, indent=2), encoding="utf-8")

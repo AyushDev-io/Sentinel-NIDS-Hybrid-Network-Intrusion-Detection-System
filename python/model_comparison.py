@@ -146,150 +146,105 @@ def run_window_comparison(
     """Compare all window-level models trained on Day 1 and tested on held-out Day 2 (929 windows)."""
     results: list[dict] = []
 
-    # 1. Frozen Phase 2 Baseline Isolation Forest (v1_window, 13 features)
+    # 1. Frozen Baseline Isolation Forest (v1_window, 13 features)
     pre, mod, meta = load_model_artifacts(models_dir)
     thr = float(meta["hyperparameters"]["anomaly_score_threshold"])
     base_pred = predict_windows(d2_win, pre, mod, threshold=thr)
     m_base = compute_classification_metrics(d2_win["is_attack"], base_pred["predicted_is_attack"])
-    m_base["model_name"] = "Phase 2 Baseline IsolationForest (v1_window, 13f)"
+    m_base["model_name"] = "Baseline IsolationForest (v1_window, 13f)"
     results.append(m_base)
 
-    # 2. Phase 4 Hybrid (v1_window + behavioral rules + FP suppression)
-    p4_pred = apply_hybrid_detection(base_pred, threshold=thr)
-    m_p4 = compute_classification_metrics(d2_win["is_attack"], p4_pred["predicted_is_attack"])
-    m_p4["model_name"] = "Phase 4 Hybrid (v1_window + Rules)"
-    results.append(m_p4)
+    # 2. Hybrid Behavioral Rules (v1_window + behavioral rules + FP suppression)
+    hyb_pred = apply_hybrid_detection(base_pred, threshold=thr)
+    m_hyb = compute_classification_metrics(d2_win["is_attack"], hyb_pred["predicted_is_attack"])
+    m_hyb["model_name"] = "Hybrid Behavioral Rules (v1_window + Rules)"
+    results.append(m_hyb)
 
     d1_benign = d1_win.loc[d1_win["is_attack"] == 0]
     y_d1 = d1_win["is_attack"].to_numpy(dtype=int)
     y_d2 = d2_win["is_attack"].reset_index(drop=True)
 
-    # 3. Improved Isolation Forest on v2_common_window (26f) & v2_window_rich (35f)
-    m_if_v2c, _, pipe_if_v2c = _fit_and_eval_isoforest(
-        "Improved IsolationForest (v2_common_window, 26f, cont=0.05)",
-        d1_benign[V2_COMMON_WINDOW_COLUMNS].to_numpy(),
-        d2_win[V2_COMMON_WINDOW_COLUMNS].to_numpy(),
-        y_d2,
-        contamination=0.05,
-        n_estimators=300,
+    window_schemas = (
+        ("v2c", "v2_common_window, 26f", V2_COMMON_WINDOW_COLUMNS),
+        ("v2r", "v2_window_rich, 35f", V2_WINDOW_RICH_COLUMNS),
     )
-    results.append(m_if_v2c)
 
-    m_if_v2r, _, pipe_if_v2r = _fit_and_eval_isoforest(
-        "Improved IsolationForest (v2_window_rich, 35f, cont=0.05)",
-        d1_benign[V2_WINDOW_RICH_COLUMNS].to_numpy(),
-        d2_win[V2_WINDOW_RICH_COLUMNS].to_numpy(),
-        y_d2,
-        contamination=0.05,
-        n_estimators=300,
-    )
-    results.append(m_if_v2r)
+    artifacts: dict[str, object] = {}
+    for key, label, cols in window_schemas:
+        x_ben = d1_benign[cols].to_numpy()
+        x_tr = d1_win[cols].to_numpy()
+        x_te = d2_win[cols].to_numpy()
 
-    # 4. Random Forest (v2_common_window 26f & v2_window_rich 35f)
-    m_rf_v2c, probs_rf_v2c, pipe_rf_v2c = _fit_and_eval_supervised(
-        "RandomForest (v2_common_window, 26f)",
-        RandomForestClassifier(
-            n_estimators=250,
-            max_depth=12,
-            min_samples_leaf=2,
-            class_weight="balanced",
-            random_state=RANDOM_STATE,
-            n_jobs=-1,
-        ),
-        d1_win[V2_COMMON_WINDOW_COLUMNS].to_numpy(),
-        y_d1,
-        d2_win[V2_COMMON_WINDOW_COLUMNS].to_numpy(),
-        y_d2,
-    )
-    results.append(m_rf_v2c)
+        m_if, _, pipe_if = _fit_and_eval_isoforest(
+            f"Improved IsolationForest ({label}, cont=0.05)",
+            x_ben,
+            x_te,
+            y_d2,
+            contamination=0.05,
+            n_estimators=300,
+        )
+        results.append(m_if)
+        artifacts[f"pipe_if_{key}"] = pipe_if
 
-    m_rf_v2r, probs_rf_v2r, pipe_rf_v2r = _fit_and_eval_supervised(
-        "RandomForest (v2_window_rich, 35f)",
-        RandomForestClassifier(
-            n_estimators=250,
-            max_depth=12,
-            min_samples_leaf=2,
-            class_weight="balanced",
-            random_state=RANDOM_STATE,
-            n_jobs=-1,
-        ),
-        d1_win[V2_WINDOW_RICH_COLUMNS].to_numpy(),
-        y_d1,
-        d2_win[V2_WINDOW_RICH_COLUMNS].to_numpy(),
-        y_d2,
-    )
-    results.append(m_rf_v2r)
+        m_rf, probs_rf, pipe_rf = _fit_and_eval_supervised(
+            f"RandomForest ({label})",
+            RandomForestClassifier(
+                n_estimators=250,
+                max_depth=12,
+                min_samples_leaf=2,
+                class_weight="balanced",
+                random_state=RANDOM_STATE,
+                n_jobs=-1,
+            ),
+            x_tr,
+            y_d1,
+            x_te,
+            y_d2,
+        )
+        results.append(m_rf)
+        artifacts[f"pipe_rf_{key}"] = pipe_rf
+        artifacts[f"probs_rf_{key}"] = probs_rf
 
-    # 5. Gradient Boosting & HistGradientBoosting (v2_common_window 26f & v2_window_rich 35f)
-    m_gb_v2c, _, _ = _fit_and_eval_supervised(
-        "GradientBoosting (v2_common_window, 26f)",
-        GradientBoostingClassifier(n_estimators=150, max_depth=4, learning_rate=0.08, random_state=RANDOM_STATE),
-        d1_win[V2_COMMON_WINDOW_COLUMNS].to_numpy(),
-        y_d1,
-        d2_win[V2_COMMON_WINDOW_COLUMNS].to_numpy(),
-        y_d2,
-    )
-    results.append(m_gb_v2c)
+        if key == "v2c":
+            m_gb, _, _ = _fit_and_eval_supervised(
+                f"GradientBoosting ({label})",
+                GradientBoostingClassifier(
+                    n_estimators=150, max_depth=4, learning_rate=0.08, random_state=RANDOM_STATE
+                ),
+                x_tr,
+                y_d1,
+                x_te,
+                y_d2,
+            )
+            results.append(m_gb)
 
-    m_hgb_v2c, probs_hgb_v2c, pipe_hgb_v2c = _fit_and_eval_supervised(
-        "HistGradientBoosting (v2_common_window, 26f)",
-        HistGradientBoostingClassifier(
-            max_iter=200,
-            max_depth=6,
-            learning_rate=0.06,
-            l2_regularization=1.0,
-            class_weight="balanced",
-            random_state=RANDOM_STATE,
-        ),
-        d1_win[V2_COMMON_WINDOW_COLUMNS].to_numpy(),
-        y_d1,
-        d2_win[V2_COMMON_WINDOW_COLUMNS].to_numpy(),
-        y_d2,
-    )
-    results.append(m_hgb_v2c)
+        m_hgb, probs_hgb, pipe_hgb = _fit_and_eval_supervised(
+            f"HistGradientBoosting ({label})",
+            HistGradientBoostingClassifier(
+                max_iter=200,
+                max_depth=6,
+                learning_rate=0.06,
+                l2_regularization=1.0,
+                class_weight="balanced",
+                random_state=RANDOM_STATE,
+            ),
+            x_tr,
+            y_d1,
+            x_te,
+            y_d2,
+        )
+        results.append(m_hgb)
+        artifacts[f"pipe_hgb_{key}"] = pipe_hgb
+        artifacts[f"probs_hgb_{key}"] = probs_hgb
 
-    m_hgb_v2r, probs_hgb_v2r, pipe_hgb_v2r = _fit_and_eval_supervised(
-        "HistGradientBoosting (v2_window_rich, 35f)",
-        HistGradientBoostingClassifier(
-            max_iter=200,
-            max_depth=6,
-            learning_rate=0.06,
-            l2_regularization=1.0,
-            class_weight="balanced",
-            random_state=RANDOM_STATE,
-        ),
-        d1_win[V2_WINDOW_RICH_COLUMNS].to_numpy(),
-        y_d1,
-        d2_win[V2_WINDOW_RICH_COLUMNS].to_numpy(),
-        y_d2,
-    )
-    results.append(m_hgb_v2r)
+    # Adaptive Hybrid Ensemble (RF + HGB + Behavioral Rules + Temporal Correlation, calibrated on Day 1 CV)
+    for key, label, _ in window_schemas:
+        ens_probs = 0.5 * artifacts[f"probs_rf_{key}"] + 0.5 * artifacts[f"probs_hgb_{key}"]  # type: ignore[operator]
+        adapt_pred = apply_adaptive_detection(d2_win, ml_probabilities=ens_probs, config=AdaptiveConfig())
+        m_adapt = compute_classification_metrics(y_d2, adapt_pred["predicted_is_attack"].reset_index(drop=True))
+        m_adapt["model_name"] = f"Adaptive Hybrid Ensemble ({label})"
+        results.append(m_adapt)
 
-    # 6. Phase 5 Adaptive Hybrid Ensemble (RF + HGB + Behavioral Rules + Temporal Correlation, calibrated on Day 1 CV)
-    ens_probs_v2c = 0.5 * probs_rf_v2c + 0.5 * probs_hgb_v2c
-    adapt_v2c = apply_adaptive_detection(d2_win, ml_probabilities=ens_probs_v2c, config=AdaptiveConfig())
-    m_adapt_v2c = compute_classification_metrics(y_d2, adapt_v2c["predicted_is_attack"].reset_index(drop=True))
-    m_adapt_v2c["model_name"] = "Phase 5 Adaptive Hybrid Ensemble (v2_common_window, 26f)"
-    results.append(m_adapt_v2c)
-
-    ens_probs_v2r = 0.5 * probs_rf_v2r + 0.5 * probs_hgb_v2r
-    adapt_v2r = apply_adaptive_detection(d2_win, ml_probabilities=ens_probs_v2r, config=AdaptiveConfig())
-    m_adapt_v2r = compute_classification_metrics(y_d2, adapt_v2r["predicted_is_attack"].reset_index(drop=True))
-    m_adapt_v2r["model_name"] = "Phase 5 Adaptive Hybrid Ensemble (v2_window_rich, 35f)"
-    results.append(m_adapt_v2r)
-
-    artifacts = {
-        "pipe_if_v2c": pipe_if_v2c,
-        "pipe_if_v2r": pipe_if_v2r,
-        "pipe_rf_v2c": pipe_rf_v2c,
-        "pipe_rf_v2r": pipe_rf_v2r,
-        "pipe_hgb_v2c": pipe_hgb_v2c,
-        "pipe_hgb_v2r": pipe_hgb_v2r,
-        "probs_rf_v2c": probs_rf_v2c,
-        "probs_rf_v2r": probs_rf_v2r,
-        "probs_hgb_v2c": probs_hgb_v2c,
-        "probs_hgb_v2r": probs_hgb_v2r,
-    }
     return results, artifacts
 
 
@@ -393,17 +348,17 @@ def main() -> int:
         "flow_comparison_day1_to_day2": flow_results,
     }
     reports_dir.mkdir(parents=True, exist_ok=True)
-    (reports_dir / "phase5_model_comparison_raw.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    (reports_dir / "model_comparison_results.json").write_text(json.dumps(summary, indent=2), encoding="utf-8")
 
-    # Save versioned Phase 5 candidate artifacts separately from frozen Phase 2 models
-    p5_dir = models_dir / "phase5"
-    p5_dir.mkdir(parents=True, exist_ok=True)
-    joblib.dump(win_artifacts["pipe_rf_v2c"], p5_dir / "rf_v2_common_window.joblib")
-    joblib.dump(win_artifacts["pipe_hgb_v2c"], p5_dir / "hgb_v2_common_window.joblib")
-    joblib.dump(win_artifacts["pipe_rf_v2r"], p5_dir / "rf_v2_window_rich.joblib")
-    joblib.dump(win_artifacts["pipe_hgb_v2r"], p5_dir / "hgb_v2_window_rich.joblib")
-    joblib.dump(flow_artifacts["pipe_rf_flow"], p5_dir / "rf_v2_flow_rich.joblib")
-    joblib.dump(flow_artifacts["pipe_hgb_flow"], p5_dir / "hgb_v2_flow_rich.joblib")
+    # Save versioned v2 candidate artifacts separately from frozen v1 models
+    v2_dir = models_dir / "v2_candidates"
+    v2_dir.mkdir(parents=True, exist_ok=True)
+    joblib.dump(win_artifacts["pipe_rf_v2c"], v2_dir / "rf_v2_common_window.joblib")
+    joblib.dump(win_artifacts["pipe_hgb_v2c"], v2_dir / "hgb_v2_common_window.joblib")
+    joblib.dump(win_artifacts["pipe_rf_v2r"], v2_dir / "rf_v2_window_rich.joblib")
+    joblib.dump(win_artifacts["pipe_hgb_v2r"], v2_dir / "hgb_v2_window_rich.joblib")
+    joblib.dump(flow_artifacts["pipe_rf_flow"], v2_dir / "rf_v2_flow_rich.joblib")
+    joblib.dump(flow_artifacts["pipe_hgb_flow"], v2_dir / "hgb_v2_flow_rich.joblib")
     return 0
 
 

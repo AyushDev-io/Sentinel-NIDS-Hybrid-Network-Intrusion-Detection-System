@@ -200,12 +200,12 @@ def test_correlator_and_adaptive_cli_flags(tmp_path: Path) -> None:
     assert rc == 0
 
 
-def test_saved_phase5_candidate_models_load_and_score() -> None:
-    p5_dir = MODELS_DIR / "phase5"
-    if not (p5_dir / "hgb_v2_window_rich.joblib").exists():
-        pytest.skip("Phase 5 candidate models not trained yet.")
-    rf = joblib.load(p5_dir / "rf_v2_window_rich.joblib")
-    hgb = joblib.load(p5_dir / "hgb_v2_window_rich.joblib")
+def test_saved_v2_candidate_models_load_and_score() -> None:
+    v2_dir = MODELS_DIR / "v2_candidates"
+    if not (v2_dir / "hgb_v2_window_rich.joblib").exists():
+        pytest.skip("v2 candidate models not trained yet.")
+    rf = joblib.load(v2_dir / "rf_v2_window_rich.joblib")
+    hgb = joblib.load(v2_dir / "hgb_v2_window_rich.joblib")
     x_dummy = np.zeros((2, len(V2_WINDOW_RICH_COLUMNS)), dtype=float)
     p_rf = rf.predict_proba(x_dummy)
     p_hgb = hgb.predict_proba(x_dummy)

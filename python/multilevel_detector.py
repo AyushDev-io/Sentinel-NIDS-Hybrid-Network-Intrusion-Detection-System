@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-import pandas as pd
 
 try:
     from python.advanced_detection import (
@@ -17,7 +16,7 @@ try:
         evaluate_window_rules,
     )
     from python.feature_extraction import FEATURE_COLUMNS as V1_FEATURE_COLUMNS
-    from python.predict import load_model_artifacts, predict_windows
+    from python.predict import load_model_artifacts
     from python.reliability import SourceReputationTracker, calibrate_confidence
 except ModuleNotFoundError:
     from advanced_detection import (
@@ -26,7 +25,7 @@ except ModuleNotFoundError:
         evaluate_window_rules,
     )
     from feature_extraction import FEATURE_COLUMNS as V1_FEATURE_COLUMNS
-    from predict import load_model_artifacts, predict_windows
+    from predict import load_model_artifacts
     from reliability import SourceReputationTracker, calibrate_confidence
 
 
@@ -58,12 +57,15 @@ class FlowLevelDetector:
         fin = int(flow.get("fin_flag_count", 0))
         psh = int(flow.get("psh_flag_count", 0))
         urg = int(flow.get("urg_flag_count", 0))
+        invalid_pkts = int(flow.get("invalid_flag_packets", 0))
         proto = str(flow.get("protocol", "OTHER") or "OTHER").upper()
         src = str(flow.get("src_ip", "") or "")
         dst = str(flow.get("dst_ip", "") or "")
 
-        # 1. Invalid TCP scan flag combinations (SYN+FIN or Xmas FIN+PSH+URG)
-        if proto == "TCP" and ((syn > 0 and fin > 0) or (fin > 0 and psh > 0 and urg > 0)):
+        # 1. Per-packet invalid TCP scan flag combinations (SYN+FIN or Xmas FIN+PSH+URG)
+        # Note: Do NOT sum syn_flag_count & fin_flag_count across multi-packet flows (normal open+close has both!).
+        has_single_pkt_combo = pkts == 1 and ((syn > 0 and fin > 0) or (fin > 0 and psh > 0 and urg > 0))
+        if proto == "TCP" and (invalid_pkts > 0 or has_single_pkt_combo):
             return {
                 "flagged": True,
                 "layer": "L1_FLOW",
@@ -216,12 +218,13 @@ class TemporalSourceCorrelator:
         l2_res: dict[str, Any],
     ) -> dict[str, Any]:
         src_ports_detail: dict[str, int] = win.get("src_ports_detail") or {}
+        src_ports_set_detail: dict[str, set[int]] = win.get("src_ports_set_detail") or {}
         src_auth_detail: dict[str, int] = win.get("src_auth_detail") or {}
         dom_src = str(win.get("dominant_src_ip", "") or "")
         w_start = float(win.get("window_start", 0.0))
 
         # Gather active sources seen in this window
-        active_srcs = set(src_ports_detail.keys())
+        active_srcs = set(src_ports_detail.keys()) | set(src_ports_set_detail.keys())
         if dom_src:
             active_srcs.add(dom_src)
 
@@ -231,7 +234,8 @@ class TemporalSourceCorrelator:
 
         for src in active_srcs:
             self._touch_source(src)
-            ports_in_win = int(src_ports_detail.get(src, 0))
+            ports_set = set(src_ports_set_detail.get(src) or ())
+            ports_in_win = len(ports_set) if src in src_ports_set_detail else int(src_ports_detail.get(src, 0))
             auth_in_win = sum(cnt for key, cnt in src_auth_detail.items() if key.startswith(f"{src}:"))
             flagged_in_win = bool(
                 (l2_res["flagged"] and src == dom_src)
@@ -241,12 +245,20 @@ class TemporalSourceCorrelator:
                 {
                     "window_start": w_start,
                     "ports": ports_in_win,
+                    "ports_set": ports_set,
                     "auth_pkts": auth_in_win,
                     "flagged": flagged_in_win,
                 }
             )
             hist = self._src_history[src]
-            cum_ports = sum(item["ports"] for item in hist)
+            # Use true distinct port union when port sets are available; fall back to int sum for count-only tests.
+            union_ports: set[int] = set()
+            has_sets = False
+            for item in hist:
+                if item["ports_set"]:
+                    has_sets = True
+                    union_ports |= item["ports_set"]
+            cum_ports = len(union_ports) if has_sets else sum(item["ports"] for item in hist)
             cum_auth = sum(item["auth_pkts"] for item in hist)
             cum_flags = sum(1 for item in hist if item["flagged"])
 
@@ -306,6 +318,35 @@ class MultiLevelDetector:
         self.layer3 = TemporalSourceCorrelator()
         self.reputation = SourceReputationTracker()
 
+    @staticmethod
+    def _normal_window_result(
+        win: dict[str, Any],
+        *,
+        score: float,
+        confidence: float,
+        source_reputation: float,
+        reason: str,
+        src_ip: str,
+        dst_ip: str,
+        protocol: str,
+    ) -> dict[str, Any]:
+        return {
+            **win,
+            "anomaly_score": score,
+            "predicted_is_attack": 0,
+            "prediction": "NORMAL",
+            "detection_type": "NORMAL",
+            "severity": "NONE",
+            "confidence": confidence,
+            "source_reputation": source_reputation,
+            "detection_reason": reason,
+            "src_ip": src_ip,
+            "dst_ip": dst_ip,
+            "protocol": protocol,
+            "active_layers": [],
+            "l1_flagged_flows": 0,
+        }
+
     def process_window(self, win: dict[str, Any]) -> dict[str, Any]:
         flows = win.get("flow_records") or []
         l1_res = self.layer1.analyze_flows(flows)
@@ -331,22 +372,16 @@ class MultiLevelDetector:
             rep = self.reputation.update(
                 dom_src, flagged=False, severity="NONE", detection_type="NORMAL", timestamp=w_start
             )
-            return {
-                **win,
-                "anomaly_score": score,
-                "predicted_is_attack": 0,
-                "prediction": "NORMAL",
-                "detection_type": "NORMAL",
-                "severity": "NONE",
-                "confidence": l2_res["confidence"],
-                "source_reputation": rep,
-                "detection_reason": "Normal across L1/L2/L3",
-                "src_ip": dom_src,
-                "dst_ip": str(win.get("dominant_dst_ip", "") or ""),
-                "protocol": str(win.get("dominant_protocol", "OTHER") or "OTHER"),
-                "active_layers": [],
-                "l1_flagged_flows": 0,
-            }
+            return self._normal_window_result(
+                win,
+                score=score,
+                confidence=l2_res["confidence"],
+                source_reputation=rep,
+                reason="Normal across L1/L2/L3",
+                src_ip=dom_src,
+                dst_ip=str(win.get("dominant_dst_ip", "") or ""),
+                protocol=str(win.get("dominant_protocol", "OTHER") or "OTHER"),
+            )
 
         # Select primary detection type & reason by specificity: L2 signature -> L3 correlation -> L1 flow -> L2 ML
         if l2_res["flagged"] and l2_res["detection_type"] in {"DOS_FLOOD", "PORT_SCAN", "BRUTE_FORCE"}:
@@ -398,22 +433,16 @@ class MultiLevelDetector:
             rep = self.reputation.update(
                 src_ip, flagged=False, severity="NONE", detection_type="NORMAL", timestamp=w_start
             )
-            return {
-                **win,
-                "anomaly_score": score,
-                "predicted_is_attack": 0,
-                "prediction": "NORMAL",
-                "detection_type": "NORMAL",
-                "severity": "NONE",
-                "confidence": conf,
-                "source_reputation": rep,
-                "detection_reason": f"Suppressed low-confidence single-layer ML signal (conf={conf:.2f})",
-                "src_ip": src_ip,
-                "dst_ip": dst_ip,
-                "protocol": proto,
-                "active_layers": [],
-                "l1_flagged_flows": 0,
-            }
+            return self._normal_window_result(
+                win,
+                score=score,
+                confidence=conf,
+                source_reputation=rep,
+                reason=f"Suppressed low-confidence single-layer ML signal (conf={conf:.2f})",
+                src_ip=src_ip,
+                dst_ip=dst_ip,
+                protocol=proto,
+            )
 
         eff_score = min(score, -(conf - 0.5) * 0.25)
         severity = assign_severity(dtype, eff_score, pps, bps, uniq_ports)

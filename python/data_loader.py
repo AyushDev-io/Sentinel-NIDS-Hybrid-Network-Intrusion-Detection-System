@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
-import hashlib
 import time
 import urllib.request
 from pathlib import Path
 
 import pandas as pd
+
+try:
+    from python.common import sha256_file
+except ModuleNotFoundError:
+    from common import sha256_file
 
 DATASET_NAME = "CIC-DDoS2019 (Public Mirror: baalajimaestro/CICDDoS2019)"
 DATASET_FILES = {
@@ -40,7 +44,7 @@ CICIDS2017_FILES = {
     },
 }
 
-# Only load columns required for Phase 1-compatible time-window aggregation and evaluation.
+# Only load columns required for packet-compatible time-window aggregation and evaluation.
 FLOW_USECOLS = [
     "Source IP",
     "Source Port",
@@ -55,14 +59,6 @@ FLOW_USECOLS = [
     "Total Length of Bwd Packets",
     "Label",
 ]
-
-
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def download_with_resume(

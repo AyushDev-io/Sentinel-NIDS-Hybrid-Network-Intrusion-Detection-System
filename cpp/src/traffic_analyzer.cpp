@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <fstream>
 #include <iomanip>
+#include <string_view>
 #include <unordered_set>
 
 namespace nids {
@@ -48,6 +49,33 @@ std::string json_escape(const std::string& text) {
     return out;
 }
 
+struct FlowDirectionKey {
+    std::string_view src_ip;
+    std::string_view dst_ip;
+    std::string_view protocol;
+    uint16_t src_port = 0;
+    uint16_t dst_port = 0;
+
+    bool operator==(const FlowDirectionKey& other) const {
+        return src_port == other.src_port &&
+               dst_port == other.dst_port &&
+               src_ip == other.src_ip &&
+               dst_ip == other.dst_ip &&
+               protocol == other.protocol;
+    }
+};
+
+struct FlowDirectionKeyHash {
+    size_t operator()(const FlowDirectionKey& k) const {
+        const std::hash<std::string_view> str_hash;
+        size_t h = str_hash(k.src_ip);
+        h ^= str_hash(k.dst_ip) + 0x9e3779b9u + (h << 6) + (h >> 2);
+        h ^= str_hash(k.protocol) + 0x9e3779b9u + (h << 6) + (h >> 2);
+        h ^= (static_cast<size_t>(k.src_port) << 16) | static_cast<size_t>(k.dst_port);
+        return h;
+    }
+};
+
 }  // namespace
 
 TrafficSummary compute_traffic_summary(const PcapReadResult& result) {
@@ -58,8 +86,8 @@ TrafficSummary compute_traffic_summary(const PcapReadResult& result) {
         return s;
     }
 
-    std::unordered_set<std::string> src_ips;
-    std::unordered_set<std::string> dst_ips;
+    std::unordered_set<std::string_view> src_ips;
+    std::unordered_set<std::string_view> dst_ips;
     double min_ts = result.packets.front().timestamp;
     double max_ts = min_ts;
 
@@ -113,7 +141,7 @@ bool write_packets_csv(const std::string& output_path,
             << "tcp_flags,syn_flag,ack_flag,rst_flag,fin_flag,psh_flag,urg_flag,direction\n";
     }
 
-    std::unordered_set<std::string> fwd_directions;
+    std::unordered_set<FlowDirectionKey, FlowDirectionKeyHash> fwd_directions;
     out << std::fixed << std::setprecision(6);
     for (const auto& pkt : packets) {
         out << pkt.index << ","
@@ -121,19 +149,21 @@ bool write_packets_csv(const std::string& output_path,
             << pkt.packet_size << ","
             << pkt.captured_size << ","
             << csv_escape(pkt.src_ip) << ","
-            << csv_escape(pkt.dst_ip) << ","
-            << (pkt.src_port ? std::to_string(*pkt.src_port) : "") << ","
-            << (pkt.dst_port ? std::to_string(*pkt.dst_port) : "") << ","
+            << csv_escape(pkt.dst_ip) << ",";
+        if (pkt.src_port) out << *pkt.src_port;
+        out << ",";
+        if (pkt.dst_port) out << *pkt.dst_port;
+        out << ","
             << csv_escape(pkt.protocol) << ","
             << (pkt.truncated ? "true" : "false");
 
         if (schema_version == "v2") {
-            std::string dir = "unknown";
+            const char* dir = "unknown";
             if (!pkt.src_ip.empty() && !pkt.dst_ip.empty()) {
-                const std::string ep_a = pkt.src_ip + ":" + (pkt.src_port ? std::to_string(*pkt.src_port) : "0");
-                const std::string ep_b = pkt.dst_ip + ":" + (pkt.dst_port ? std::to_string(*pkt.dst_port) : "0");
-                const std::string fwd_key = ep_a + "->" + ep_b + "|" + pkt.protocol;
-                const std::string rev_key = ep_b + "->" + ep_a + "|" + pkt.protocol;
+                const uint16_t sp = pkt.src_port.value_or(0);
+                const uint16_t dp = pkt.dst_port.value_or(0);
+                const FlowDirectionKey fwd_key{pkt.src_ip, pkt.dst_ip, pkt.protocol, sp, dp};
+                const FlowDirectionKey rev_key{pkt.dst_ip, pkt.src_ip, pkt.protocol, dp, sp};
                 if (fwd_directions.count(fwd_key)) {
                     dir = "fwd";
                 } else if (fwd_directions.count(rev_key)) {
@@ -145,8 +175,9 @@ bool write_packets_csv(const std::string& output_path,
             }
 
             const uint8_t fl = pkt.has_tcp_flags ? pkt.tcp_flags : 0;
-            out << "," << (pkt.has_tcp_flags ? std::to_string(fl) : "")
-                << "," << ((fl & 0x02u) ? 1 : 0)
+            out << ",";
+            if (pkt.has_tcp_flags) out << static_cast<unsigned>(fl);
+            out << "," << ((fl & 0x02u) ? 1 : 0)
                 << "," << ((fl & 0x10u) ? 1 : 0)
                 << "," << ((fl & 0x04u) ? 1 : 0)
                 << "," << ((fl & 0x01u) ? 1 : 0)

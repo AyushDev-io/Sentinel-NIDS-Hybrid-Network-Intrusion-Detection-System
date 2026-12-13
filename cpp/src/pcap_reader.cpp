@@ -39,11 +39,21 @@ std::string format_ipv6(const uint8_t* ip) {
     return std::string(buf);
 }
 
+const char* ip_proto_name(uint8_t ip_proto) {
+    switch (ip_proto) {
+        case 6:  return "TCP";
+        case 17: return "UDP";
+        case 1:
+        case 58: return "ICMP";
+        default: return "OTHER";
+    }
+}
+
 // Map IP protocol number to a readable name; populate ports for TCP/UDP if bytes allow.
 void parse_transport(uint8_t ip_proto, const uint8_t* data, size_t len, PacketRecord& rec) {
+    rec.protocol = ip_proto_name(ip_proto);
     switch (ip_proto) {
         case 6:  // TCP
-            rec.protocol = "TCP";
             if (len >= 4) {
                 rec.src_port = be_u16(data);
                 rec.dst_port = be_u16(data + 2);
@@ -55,7 +65,6 @@ void parse_transport(uint8_t ip_proto, const uint8_t* data, size_t len, PacketRe
             if (len < 20) rec.truncated = true;
             break;
         case 17:  // UDP
-            rec.protocol = "UDP";
             if (len >= 4) {
                 rec.src_port = be_u16(data);
                 rec.dst_port = be_u16(data + 2);
@@ -64,11 +73,9 @@ void parse_transport(uint8_t ip_proto, const uint8_t* data, size_t len, PacketRe
             break;
         case 1:   // ICMPv4
         case 58:  // ICMPv6
-            rec.protocol = "ICMP";
             if (len < 4) rec.truncated = true;
             break;
         default:
-            rec.protocol = "OTHER";
             break;
     }
 }
@@ -93,10 +100,7 @@ void parse_ipv4(const uint8_t* data, size_t len, PacketRecord& rec) {
 
     // Non-first IP fragments do not carry transport headers; still record L3 protocol.
     if (frag_offset != 0) {
-        if (ip_proto == 6) rec.protocol = "TCP";
-        else if (ip_proto == 17) rec.protocol = "UDP";
-        else if (ip_proto == 1) rec.protocol = "ICMP";
-        else rec.protocol = "OTHER";
+        rec.protocol = ip_proto_name(ip_proto);
         return;
     }
 

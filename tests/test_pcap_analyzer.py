@@ -7,6 +7,8 @@ from pathlib import Path
 
 import pytest
 
+from python.common import write_pcap
+
 ROOT_DIR = Path(__file__).resolve().parent.parent
 ANALYZER_EXE = ROOT_DIR / "build" / "pcap_analyzer.exe"
 
@@ -59,15 +61,6 @@ def make_udp(sport: int, dport: int) -> bytes:
 
 def make_icmp() -> bytes:
     return struct.pack("!BBHI", 8, 0, 0, 0)
-
-
-def write_pcap(path: Path, packets: list[tuple[int, int, bytes]], link_type: int = 1,
-               endian: str = "<", magic: int = 0xA1B2C3D4) -> None:
-    with path.open("wb") as f:
-        f.write(struct.pack(f"{endian}IHHIIII", magic, 2, 4, 0, 0, 65535, link_type))
-        for ts_sec, ts_sub, data in packets:
-            f.write(struct.pack(f"{endian}IIII", ts_sec, ts_sub, len(data), len(data)))
-            f.write(data)
 
 
 def run_analyzer(pcap_path: Path, out_dir: Path) -> subprocess.CompletedProcess:

@@ -1,7 +1,6 @@
 from pathlib import Path
 
 import pandas as pd
-import pytest
 
 from python.advanced_detection import (
     apply_hybrid_detection,

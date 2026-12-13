@@ -4,20 +4,19 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import datetime, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
+
+try:
+    from python.common import utc_now_iso
+except ModuleNotFoundError:
+    from common import utc_now_iso
 
 DEFAULT_LOG_PATH = Path("logs/nids.log")
 DEFAULT_STATS_PATH = Path("reports/monitoring_stats.json")
 
 SEVERITY_KEYS = ("LOW", "MEDIUM", "HIGH", "CRITICAL")
-
-
-def utc_now_iso() -> str:
-    """Return current UTC timestamp in ISO-8601 format."""
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def default_monitoring_stats() -> dict[str, Any]:

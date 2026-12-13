@@ -25,7 +25,7 @@
           69
         ]
       ],
-      "model_name": "Phase 2 Baseline IsolationForest (v1_window, 13f)"
+      "model_name": "Baseline IsolationForest (v1_window, 13f)"
     },
     {
       "total_samples": 929,
@@ -51,7 +51,7 @@
           69
         ]
       ],
-      "model_name": "Phase 4 Hybrid (v1_window + Rules)"
+      "model_name": "Hybrid Behavioral Rules (v1_window + Rules)"
     },
     {
       "total_samples": 929,
@@ -273,7 +273,7 @@
           279
         ]
       ],
-      "model_name": "Phase 5 Adaptive Hybrid Ensemble (v2_common_window, 26f)"
+      "model_name": "Adaptive Hybrid Ensemble (v2_common_window, 26f)"
     },
     {
       "total_samples": 929,
@@ -299,7 +299,7 @@
           313
         ]
       ],
-      "model_name": "Phase 5 Adaptive Hybrid Ensemble (v2_window_rich, 35f)"
+      "model_name": "Adaptive Hybrid Ensemble (v2_window_rich, 35f)"
     }
   ],
   "flow_comparison_day1_to_day2": [

@@ -1,6 +1,6 @@
-"""Phase 5 Versioned Feature Engineering (v2_common_window, v2_window_rich, v2_flow_rich).
+"""Versioned Feature Engineering (v2_common_window, v2_window_rich, v2_flow_rich).
 
-Preserves the Phase 2 v1_window 13-feature schema intact while adding statistically
+Preserves the v1_window 13-feature schema intact while adding statistically
 supported packet-size distribution, IAT, burst-velocity, TCP-flag, and temporal features.
 """
 
@@ -29,7 +29,7 @@ SCHEMA_VERSION_V2_COMMON = "v2_common_window"
 SCHEMA_VERSION_V2_WINDOW_RICH = "v2_window_rich"
 SCHEMA_VERSION_V2_FLOW_RICH = "v2_flow_rich"
 
-# 13 new features supported by BOTH Phase 1 packets.csv and CICFlowMeter flow CSVs.
+# 13 new features supported by BOTH packet-level CSVs and CICFlowMeter flow CSVs.
 V2_COMMON_EXTRA_COLUMNS: list[str] = [
     "min_packet_size",
     "max_packet_size",
@@ -178,7 +178,7 @@ def extract_v2_common_from_packets(
     window_seconds: float = DEFAULT_WINDOW_SECONDS,
 ) -> pd.DataFrame:
     """
-    Extract v2_common_window (26 features) from Phase 1 packet-level records (packets.csv).
+    Extract v2_common_window (26 features) from packet-level records (packets.csv).
 
     Computes v1_window features plus packet size distribution, intra-window IATs,
     subflow burst velocity, and causal 3-window sliding behavioral context.
@@ -422,24 +422,28 @@ def extract_v2_window_features_from_flows(
         df["_label"] = "BENIGN"
 
     grouped = df.groupby("window_start", sort=True)
+    win_sizes = grouped.size()
     pkt_cnt = grouped["_flow_pkts"].sum().to_numpy(dtype=np.float64)
     tot_bytes = grouped["_flow_bytes"].sum().to_numpy(dtype=np.float64)
+    tcp_pkts = grouped["_tcp_pkts"].sum().to_numpy(dtype=np.float64)
+    udp_pkts = grouped["_udp_pkts"].sum().to_numpy(dtype=np.float64)
+    atk_sum = grouped["_attack"].sum().to_numpy(dtype=int)
     safe_pkt = np.where(pkt_cnt > 0.0, pkt_cnt, np.nan)
 
     agg_dict = {
-        "window_start": grouped.size().index.to_numpy(dtype=np.float64),
+        "window_start": win_sizes.index.to_numpy(dtype=np.float64),
         "packet_count": pkt_cnt,
         "total_bytes": tot_bytes,
         "average_packet_size": np.nan_to_num(tot_bytes / safe_pkt, nan=0.0),
         "packets_per_second": pkt_cnt / float(window_seconds),
         "bytes_per_second": tot_bytes / float(window_seconds),
-        "tcp_packet_count": grouped["_tcp_pkts"].sum().to_numpy(dtype=np.float64),
-        "udp_packet_count": grouped["_udp_pkts"].sum().to_numpy(dtype=np.float64),
+        "tcp_packet_count": tcp_pkts,
+        "udp_packet_count": udp_pkts,
         "unique_source_ips": grouped["_src_ip"].nunique(dropna=True).to_numpy(dtype=np.float64),
         "unique_destination_ips": grouped["_dst_ip"].nunique(dropna=True).to_numpy(dtype=np.float64),
         "unique_destination_ports": grouped["_dst_port"].nunique(dropna=True).to_numpy(dtype=np.float64),
-        "tcp_ratio": np.nan_to_num(grouped["_tcp_pkts"].sum().to_numpy(dtype=np.float64) / safe_pkt, nan=0.0),
-        "udp_ratio": np.nan_to_num(grouped["_udp_pkts"].sum().to_numpy(dtype=np.float64) / safe_pkt, nan=0.0),
+        "tcp_ratio": np.nan_to_num(tcp_pkts / safe_pkt, nan=0.0),
+        "udp_ratio": np.nan_to_num(udp_pkts / safe_pkt, nan=0.0),
         "protocol_diversity": grouped["_proto_tag"].nunique(dropna=True).to_numpy(dtype=np.float64),
         "min_packet_size": grouped["_min_len"].min().to_numpy(dtype=np.float64),
         "max_packet_size": grouped["_max_len"].max().to_numpy(dtype=np.float64),
@@ -451,8 +455,8 @@ def extract_v2_window_features_from_flows(
         "iat_mean_us": grouped["_iat_mean"].mean().to_numpy(dtype=np.float64),
         "iat_std_us": grouped["_iat_std"].mean().to_numpy(dtype=np.float64),
         "iat_min_us": grouped["_iat_min"].min().to_numpy(dtype=np.float64),
-        "attack_flow_count": grouped["_attack"].sum().to_numpy(dtype=int),
-        "is_attack": (grouped["_attack"].sum() > 0).to_numpy(dtype=int),
+        "attack_flow_count": atk_sum,
+        "is_attack": (atk_sum > 0).astype(int),
         "window_label": grouped["_label"]
         .agg(lambda s: "BENIGN" if (s == "BENIGN").all() else ",".join(sorted(set(s) - {"BENIGN"})))
         .to_numpy(),
@@ -471,7 +475,7 @@ def extract_v2_window_features_from_flows(
                 "syn_to_ack_ratio": syn_sum / np.maximum(ack_sum, 1.0),
                 "down_up_ratio": grouped["_down_up"].mean().to_numpy(dtype=np.float64),
                 "zero_std_flow_ratio": grouped["_zero_std"].mean().to_numpy(dtype=np.float64),
-                "flow_count_in_window": grouped.size().to_numpy(dtype=np.float64),
+                "flow_count_in_window": win_sizes.to_numpy(dtype=np.float64),
             }
         )
 

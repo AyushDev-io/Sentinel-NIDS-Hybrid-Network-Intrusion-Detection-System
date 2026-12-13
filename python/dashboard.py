@@ -30,7 +30,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>NIDS Phase 6 — Real-Time Monitoring Dashboard</title>
+  <title>NIDS — Real-Time Monitoring Dashboard</title>
   <style>
     :root { --bg:#0f172a; --card:#1e293b; --text:#e2e8f0; --muted:#94a3b8; --accent:#38bdf8; --ok:#22c55e; --warn:#f59e0b; --crit:#ef4444; }
     body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:var(--bg); color:var(--text); padding:20px; }
@@ -68,6 +68,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     </table>
   </div>
 <script>
+function esc(v) {
+  return String(v === undefined || v === null ? '' : v)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
 async function refresh() {
   const [st, al] = await Promise.all([fetch('/api/status').then(r=>r.json()), fetch('/api/alerts?limit=20').then(r=>r.json())]);
   const live = st.live_status || {};
@@ -87,10 +95,13 @@ async function refresh() {
     ['Model Confidence', live.last_confidence !== undefined ? live.last_confidence : 'n/a'],
     ['Resources (RSS / CPU)', (res.process_rss_mib||0) + ' MiB / ' + (res.process_cpu_seconds||0) + 's']
   ];
-  document.getElementById('kpis').innerHTML = kpis.map(([k,v])=>`<div class="card"><div class="label">${k}</div><div class="val">${v}</div></div>`).join('');
+  document.getElementById('kpis').innerHTML = kpis.map(([k,v])=>`<div class="card"><div class="label">${esc(k)}</div><div class="val">${esc(v)}</div></div>`).join('');
   document.getElementById('breakdowns').textContent = JSON.stringify({by_severity: dbAgg.by_severity || {}, by_type: dbAgg.by_type || {}}, null, 2);
   document.getElementById('sources').textContent = JSON.stringify((live.suspicious_sources && live.suspicious_sources.length) ? live.suspicious_sources : (dbAgg.top_sources || []), null, 2);
-  const rows = (al.alerts || []).map(a => `<tr><td>#${a.id}</td><td>${a.timestamp}</td><td><span class="badge ${a.severity}">${a.severity}</span></td><td>${a.detection_type}</td><td>${a.src_ip||'N/A'} &rarr; ${a.dst_ip||'N/A'} (${a.protocol||'N/A'})</td><td>${Number(a.anomaly_score).toFixed(4)}</td><td>${a.reason||''}</td></tr>`).join('');
+  const rows = (al.alerts || []).map(a => {
+    const sevClass = ['CRITICAL','HIGH','MEDIUM','LOW'].includes(a.severity) ? a.severity : 'LOW';
+    return `<tr><td>#${esc(a.id)}</td><td>${esc(a.timestamp)}</td><td><span class="badge ${sevClass}">${esc(a.severity)}</span></td><td>${esc(a.detection_type)}</td><td>${esc(a.src_ip||'N/A')} &rarr; ${esc(a.dst_ip||'N/A')} (${esc(a.protocol||'N/A')})</td><td>${esc(Number(a.anomaly_score).toFixed(4))}</td><td>${esc(a.reason||'')}</td></tr>`;
+  }).join('');
   document.getElementById('alerts-body').innerHTML = rows || '<tr><td colspan="7">No stored alerts yet.</td></tr>';
 }
 refresh(); setInterval(refresh, 2000);
@@ -173,11 +184,21 @@ class _DashboardHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return  # Keep console clean during HTTP polling
 
+    def _send_security_headers(self) -> None:
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; object-src 'none'",
+        )
+
     def _send_json(self, payload: dict[str, Any], code: int = 200) -> None:
         body = json.dumps(payload, indent=2).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
+        self._send_security_headers()
         self.end_headers()
         self.wfile.write(body)
 
@@ -188,6 +209,7 @@ class _DashboardHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(html)))
+            self._send_security_headers()
             self.end_headers()
             self.wfile.write(html)
             return
@@ -221,8 +243,15 @@ def create_dashboard_server(
     db_path: Path,
     stats_path: Path,
     status_path: Path,
+    allow_non_loopback: bool = False,
 ) -> ThreadingHTTPServer:
     """Create a ThreadingHTTPServer bound to host:port serving real NIDS telemetry."""
+    if not allow_non_loopback and host not in {"127.0.0.1", "localhost", "::1"}:
+        raise ValueError(
+            f"Refusing non-loopback dashboard bind '{host}' without allow_non_loopback=True."
+        )
+    if port < 0 or port > 65535:
+        raise ValueError(f"Invalid TCP port: {port}")
     handler = partial(
         _DashboardHandler,
         db_path=db_path,

@@ -10,30 +10,33 @@ from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
-import pandas as pd
 
 try:
-    from python.adaptive_detection import AdaptiveConfig, apply_adaptive_detection
-    from python.advanced_detection import AUTH_SENSITIVE_PORTS, apply_hybrid_detection
-    from python.alert_storage import VALID_SEVERITIES, init_alerts_db, save_alert, utc_now_iso
-    from python.feature_engineering_v2 import V2_COMMON_WINDOW_COLUMNS
-    from python.feature_extraction import FEATURE_COLUMNS as V1_FEATURE_COLUMNS
+    from python.advanced_detection import AUTH_SENSITIVE_PORTS
+    from python.alert_storage import VALID_SEVERITIES, init_alerts_db, save_alert
+    from python.common import format_utc_iso, utc_now_iso
     from python.live_capture import BaseCaptureSource, CapturedPacket
     from python.monitoring import log_event, record_run_stats
     from python.multilevel_detector import MultiLevelDetector
-    from python.predict import load_model_artifacts, predict_windows
     from python.reliability import AlertSuppressionCache, write_live_status_snapshot
 except ModuleNotFoundError:
-    from adaptive_detection import AdaptiveConfig, apply_adaptive_detection
-    from advanced_detection import AUTH_SENSITIVE_PORTS, apply_hybrid_detection
-    from alert_storage import VALID_SEVERITIES, init_alerts_db, save_alert, utc_now_iso
-    from feature_engineering_v2 import V2_COMMON_WINDOW_COLUMNS
-    from feature_extraction import FEATURE_COLUMNS as V1_FEATURE_COLUMNS
+    from advanced_detection import AUTH_SENSITIVE_PORTS
+    from alert_storage import VALID_SEVERITIES, init_alerts_db, save_alert
+    from common import format_utc_iso, utc_now_iso
     from live_capture import BaseCaptureSource, CapturedPacket
     from monitoring import log_event, record_run_stats
     from multilevel_detector import MultiLevelDetector
-    from predict import load_model_artifacts, predict_windows
     from reliability import AlertSuppressionCache, write_live_status_snapshot
+
+
+def _sample_std(count: int, sum_x: float, sum_x_sq: float) -> float:
+    """Compute sample standard deviation (ddof=1) from running sum and sum-of-squares."""
+    if count <= 1:
+        return 0.0
+    n = float(count)
+    mean_x = sum_x / n
+    var_x = max(0.0, (sum_x_sq / (n - 1.0)) - (n / (n - 1.0)) * (mean_x * mean_x))
+    return math.sqrt(var_x)
 
 
 @dataclass
@@ -54,6 +57,7 @@ class _SubflowAccum:
     fin_count: int = 0
     psh_count: int = 0
     urg_count: int = 0
+    invalid_flag_packets: int = 0
     src_ip: str = ""
     dst_ip: str = ""
     dst_port: int | None = None
@@ -79,6 +83,10 @@ class _SubflowAccum:
         self.fin_count += int(pkt.fin_flag)
         self.psh_count += int(pkt.psh_flag)
         self.urg_count += int(pkt.urg_flag)
+        if pkt.protocol == "TCP" and (
+            (pkt.syn_flag and pkt.fin_flag) or (pkt.fin_flag and pkt.psh_flag and pkt.urg_flag)
+        ):
+            self.invalid_flag_packets += 1
 
 
 @dataclass
@@ -107,6 +115,7 @@ class _WindowBucket:
     dst_counts: dict[str, int] = field(default_factory=lambda: defaultdict(int))
     port_counts: dict[int, int] = field(default_factory=lambda: defaultdict(int))
     src_ports_map: dict[str, set[int]] = field(default_factory=lambda: defaultdict(set))
+    src_probe_ports_map: dict[str, set[int]] = field(default_factory=lambda: defaultdict(set))
     auth_port_packets: int = 0
     src_auth_counts: dict[tuple[str, int], int] = field(default_factory=lambda: defaultdict(int))
     subflows: dict[tuple[str, str, int | None, str], _SubflowAccum] = field(default_factory=dict)
@@ -145,11 +154,17 @@ class _WindowBucket:
             self.dst_counts[dst] += 1
 
         dport = pkt.dst_port
+        sport = pkt.src_port
         if dport is not None and 0 <= int(dport) <= 65535:
             dp = int(dport)
             self.port_counts[dp] += 1
             if src:
                 self.src_ports_map[src].add(dp)
+                # Exclude well-known service replies (src_port < 1024 -> ephemeral dp >= 1024) & pure ACK data packets
+                is_service_reply = sport is not None and int(sport) < 1024 and dp >= 1024
+                is_tcp_ack_data = proto == "TCP" and pkt.ack_flag == 1 and pkt.syn_flag == 0
+                if not is_service_reply and not is_tcp_ack_data:
+                    self.src_probe_ports_map[src].add(dp)
             if dp in AUTH_SENSITIVE_PORTS:
                 self.auth_port_packets += 1
                 if src:
@@ -245,13 +260,7 @@ class StreamingWindowBuffer:
         tcp_r = float(bucket.tcp_packets) / n if n > 0 else 0.0
         udp_r = float(bucket.udp_packets) / n if n > 0 else 0.0
 
-        # Variance & std
-        if bucket.packet_count > 1:
-            mean_s = bucket.sum_size / n
-            var_s = max(0.0, (bucket.sum_size_sq / (n - 1.0)) - (n / (n - 1.0)) * (mean_s * mean_s))
-            std_sz = math.sqrt(var_s)
-        else:
-            std_sz = 0.0
+        std_sz = _sample_std(bucket.packet_count, bucket.sum_size, bucket.sum_size_sq)
         min_sz = float(bucket.min_size) if bucket.packet_count > 0 else 0.0
         max_sz = float(bucket.max_size) if bucket.packet_count > 0 else 0.0
 
@@ -276,15 +285,7 @@ class StreamingWindowBuffer:
             sf_durs.append(dur_us)
             sf_pps_list.append(fpps)
             sf_mean_len = sf.sum_len / sf.packets if sf.packets > 0 else 0.0
-            if sf.packets > 1:
-                sf_var = max(
-                    0.0,
-                    (sf.sum_len_sq / (sf.packets - 1.0))
-                    - (sf.packets / (sf.packets - 1.0)) * (sf_mean_len * sf_mean_len),
-                )
-                sf_std_len = math.sqrt(sf_var)
-            else:
-                sf_std_len = 0.0
+            sf_std_len = _sample_std(sf.packets, sf.sum_len, sf.sum_len_sq)
             flow_records.append(
                 {
                     "src_ip": sf.src_ip,
@@ -306,19 +307,20 @@ class StreamingWindowBuffer:
                     "fin_flag_count": sf.fin_count,
                     "psh_flag_count": sf.psh_count,
                     "urg_flag_count": sf.urg_count,
+                    "invalid_flag_packets": sf.invalid_flag_packets,
                 }
             )
 
-        mean_dur = float(np.mean(sf_durs)) if sf_durs else 0.0
-        min_dur = float(np.min(sf_durs)) if sf_durs else 0.0
-        mean_fpps = float(np.mean(sf_pps_list)) if sf_pps_list else 0.0
-        max_fpps = float(np.max(sf_pps_list)) if sf_pps_list else 0.0
+        mean_dur = (sum(sf_durs) / len(sf_durs)) if sf_durs else 0.0
+        min_dur = min(sf_durs) if sf_durs else 0.0
+        mean_fpps = (sum(sf_pps_list) / len(sf_pps_list)) if sf_pps_list else 0.0
+        max_fpps = max(sf_pps_list) if sf_pps_list else 0.0
 
         # Causal 3-window rolling context
-        prev_port_mean = float(np.mean(self._rolling_ports)) if self._rolling_ports else float(len(bucket.port_counts))
+        prev_port_mean = (sum(self._rolling_ports) / len(self._rolling_ports)) if self._rolling_ports else float(len(bucket.port_counts))
         self._rolling_pkts.append(n)
         self._rolling_ports.append(float(len(bucket.port_counts)))
-        roll_pkt_mean = float(np.mean(self._rolling_pkts))
+        roll_pkt_mean = sum(self._rolling_pkts) / len(self._rolling_pkts)
         roll_pps_ratio = n / max(roll_pkt_mean, 1.0)
         roll_port_delta = float(len(bucket.port_counts)) - prev_port_mean
 
@@ -331,7 +333,7 @@ class StreamingWindowBuffer:
             dom_port, dom_port_pkts = -1, 0
 
         max_src_pkts = max(bucket.src_counts.values()) if bucket.src_counts else 0
-        max_src_ports = max((len(ps) for ps in bucket.src_ports_map.values()), default=0)
+        max_src_ports = max((len(ps) for ps in bucket.src_probe_ports_map.values()), default=0)
         max_src_auth = max(bucket.src_auth_counts.values()) if bucket.src_auth_counts else 0
 
         return {
@@ -382,7 +384,8 @@ class StreamingWindowBuffer:
             "max_src_dst_ports": float(max_src_ports),
             "auth_port_packets": float(bucket.auth_port_packets),
             "max_src_auth_packets": float(max_src_auth),
-            "src_ports_detail": {k: len(v) for k, v in bucket.src_ports_map.items()},
+            "src_ports_detail": {k: len(v) for k, v in bucket.src_probe_ports_map.items()},
+            "src_ports_set_detail": {k: set(v) for k, v in bucket.src_probe_ports_map.items()},
             "src_auth_detail": {f"{s}:{p}": c for (s, p), c in bucket.src_auth_counts.items()},
             "flow_records": flow_records,
         }
@@ -466,14 +469,16 @@ class StreamingDetectionRunner:
         self.status_path = status_path
         self.dedup_cooldown_seconds = dedup_cooldown_seconds
 
-        self.preprocessor, self.model, self.metadata = load_model_artifacts(self.models_dir)
-        self.threshold = float(self.metadata["hyperparameters"]["anomaly_score_threshold"])
+        self.multilevel = MultiLevelDetector(self.models_dir)
+        self.preprocessor = self.multilevel.layer2.preprocessor
+        self.model = self.multilevel.layer2.model
+        self.metadata = self.multilevel.layer2.metadata
+        self.threshold = self.multilevel.layer2.threshold
         self.buffer = StreamingWindowBuffer(
             window_seconds=window_seconds,
             slide_seconds=slide_seconds,
             lateness_watermark_seconds=lateness_watermark_seconds,
         )
-        self.multilevel = MultiLevelDetector(self.models_dir)
         self.suppression = AlertSuppressionCache(cooldown_seconds=float(dedup_cooldown_seconds))
         self._detector_fn = detector_fn
         init_alerts_db(self.db_path)
@@ -512,8 +517,8 @@ class StreamingDetectionRunner:
             dst_ip = str(scored.get("dst_ip", win.get("dominant_dst_ip", "")) or "")
             proto = str(scored.get("protocol", win.get("dominant_protocol", "")) or "")
 
-            win_start_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(win["window_start"])))
-            win_end_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(float(win["window_end"])))
+            win_start_iso = format_utc_iso(win["window_start"])
+            win_end_iso = format_utc_iso(win["window_end"])
 
             if self.suppression.should_emit(dtype, src_ip, dst_ip, float(win["window_start"])):
                 alert_rec = {
@@ -587,8 +592,8 @@ class StreamingDetectionRunner:
                 "throughput_pps": round(self.last_throughput_pps, 2),
                 "throughput_bps": round(self.last_throughput_bps, 2),
                 "last_confidence": round(self.last_confidence, 4),
-                "avg_latency_ms": round(float(np.mean(lats)), 3) if lats else 0.0,
-                "peak_latency_ms": round(float(np.max(lats)), 3) if lats else 0.0,
+                "avg_latency_ms": round(sum(lats) / len(lats), 3) if lats else 0.0,
+                "peak_latency_ms": round(max(lats), 3) if lats else 0.0,
                 "suspicious_sources": self.multilevel.reputation.top_suspicious_sources(limit=10),
             },
         )
@@ -658,8 +663,8 @@ class StreamingDetectionRunner:
             "anomalous_windows": self.anomalous_windows,
             "alerts_saved": self.alerts_saved,
             "duplicates_skipped": self.duplicates_skipped,
-            "avg_latency_ms": round(float(np.mean(lats)), 3) if lats else 0.0,
-            "peak_latency_ms": round(float(np.max(lats)), 3) if lats else 0.0,
+            "avg_latency_ms": round(sum(lats) / len(lats), 3) if lats else 0.0,
+            "peak_latency_ms": round(max(lats), 3) if lats else 0.0,
             "elapsed_ms": round(total_ms, 2),
             "window_results": results,
         }

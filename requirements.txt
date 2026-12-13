@@ -1,6 +1,9 @@
-# Phase 1 & Phase 2 dependencies (Python 3.14)
+# Core NIDS & SOC Frontend dependencies (Python 3.14 verified)
 pytest>=9.0.0
 numpy>=2.5.0
 pandas>=3.0.0
 scikit-learn>=1.9.0
+scipy>=1.18.0
 joblib>=1.5.0
+streamlit>=1.68.0
+plotly>=7.2.0

@@ -60,7 +60,7 @@ def test_duplicate_alert_handling(tmp_path: Path) -> None:
     assert len(get_recent_alerts(limit=10, db_path=db_path)) == 1
 
 
-def test_phase4_enriched_fields_filtering_and_cooldown_dedup(tmp_path: Path) -> None:
+def test_enriched_fields_filtering_and_cooldown_dedup(tmp_path: Path) -> None:
     db_path = tmp_path / "enriched.db"
     a1 = {
         **_sample_alert("2026-01-01T00:00:00Z", "s1.csv"),
@@ -109,10 +109,10 @@ def test_phase4_enriched_fields_filtering_and_cooldown_dedup(tmp_path: Path) -> 
     assert scans[0]["severity"] == "HIGH"
 
 
-def test_phase3_to_phase4_sqlite_schema_migration(tmp_path: Path) -> None:
+def test_legacy_to_enriched_sqlite_schema_migration(tmp_path: Path) -> None:
     import sqlite3
 
-    db_path = tmp_path / "legacy_phase3.db"
+    db_path = tmp_path / "legacy_alerts.db"
     with sqlite3.connect(db_path) as conn:
         conn.execute(
             """

@@ -1,11 +1,16 @@
-"""SQLite persistence layer for ANOMALOUS traffic window alerts (Phase 3 + Phase 4)."""
+"""SQLite persistence layer for ANOMALOUS traffic window alerts."""
 
 from __future__ import annotations
 
 import sqlite3
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
+
+try:
+    from python.common import utc_now_iso
+except ModuleNotFoundError:
+    from common import utc_now_iso
 
 DEFAULT_ALERTS_DB = Path("data/alerts.db")
 VALID_SEVERITIES = ("LOW", "MEDIUM", "HIGH", "CRITICAL")
@@ -35,7 +40,7 @@ CREATE TABLE IF NOT EXISTS alerts (
 );
 """
 
-PHASE4_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
+ALERT_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("severity", "TEXT NOT NULL DEFAULT 'MEDIUM'"),
     ("detection_type", "TEXT NOT NULL DEFAULT 'ANOMALOUS_BEHAVIOR'"),
     ("src_ip", "TEXT NOT NULL DEFAULT ''"),
@@ -44,55 +49,33 @@ PHASE4_MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("reason", "TEXT NOT NULL DEFAULT ''"),
 )
 
-INSERT_ALERT_SQL = """
-INSERT OR IGNORE INTO alerts (
-    timestamp,
-    window_start,
-    window_end,
-    prediction,
-    anomaly_score,
-    packet_count,
-    total_bytes,
-    packets_per_second,
-    bytes_per_second,
-    tcp_packet_count,
-    udp_packet_count,
-    source,
-    severity,
-    detection_type,
-    src_ip,
-    dst_ip,
-    protocol,
-    reason
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-"""
+ALERT_COLUMNS: tuple[str, ...] = (
+    "id",
+    "timestamp",
+    "window_start",
+    "window_end",
+    "prediction",
+    "anomaly_score",
+    "packet_count",
+    "total_bytes",
+    "packets_per_second",
+    "bytes_per_second",
+    "tcp_packet_count",
+    "udp_packet_count",
+    "source",
+    "severity",
+    "detection_type",
+    "src_ip",
+    "dst_ip",
+    "protocol",
+    "reason",
+)
 
-BASE_SELECT_COLUMNS = """
-    id,
-    timestamp,
-    window_start,
-    window_end,
-    prediction,
-    anomaly_score,
-    packet_count,
-    total_bytes,
-    packets_per_second,
-    bytes_per_second,
-    tcp_packet_count,
-    udp_packet_count,
-    source,
-    severity,
-    detection_type,
-    src_ip,
-    dst_ip,
-    protocol,
-    reason
-"""
+_INSERT_COLUMNS_SQL = ", ".join(ALERT_COLUMNS[1:])
+_INSERT_PLACEHOLDERS_SQL = ", ".join(["?"] * (len(ALERT_COLUMNS) - 1))
+INSERT_ALERT_SQL = f"INSERT OR IGNORE INTO alerts ({_INSERT_COLUMNS_SQL}) VALUES ({_INSERT_PLACEHOLDERS_SQL});"
 
-
-def utc_now_iso() -> str:
-    """Return current UTC timestamp in explicit ISO-8601 format."""
-    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+BASE_SELECT_COLUMNS = ", ".join(ALERT_COLUMNS)
 
 
 def _connect(db_path: Path) -> sqlite3.Connection:
@@ -106,7 +89,7 @@ def _connect(db_path: Path) -> sqlite3.Connection:
 
 
 def init_alerts_db(db_path: Path = DEFAULT_ALERTS_DB) -> None:
-    """Create the SQLite database and alerts table, migrating Phase 3 schemas if needed."""
+    """Create the SQLite database and alerts table, migrating legacy schemas if needed."""
     try:
         with closing(_connect(db_path)) as conn:
             with conn:
@@ -115,7 +98,7 @@ def init_alerts_db(db_path: Path = DEFAULT_ALERTS_DB) -> None:
                     row["name"]
                     for row in conn.execute("PRAGMA table_info(alerts);").fetchall()
                 }
-                for col_name, col_def in PHASE4_MIGRATION_COLUMNS:
+                for col_name, col_def in ALERT_MIGRATION_COLUMNS:
                     if col_name not in existing_cols:
                         conn.execute(f"ALTER TABLE alerts ADD COLUMN {col_name} {col_def};")
                 conn.execute("CREATE INDEX IF NOT EXISTS idx_alerts_severity ON alerts (severity);")

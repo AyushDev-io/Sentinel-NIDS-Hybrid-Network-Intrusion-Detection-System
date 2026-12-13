@@ -77,7 +77,7 @@ def test_model_save_reload_and_predict_unseen(tmp_path: Path) -> None:
     assert list(preds["prediction"]) == ["NORMAL", "ANOMALOUS"]
 
 
-def test_saved_model_runs_on_phase1_packets_csv() -> None:
+def test_saved_model_runs_on_sample_packets_csv() -> None:
     models_dir = ROOT_DIR / "models"
     if not (models_dir / "isolation_forest.joblib").exists():
         pytest.skip("Saved model not trained yet.")

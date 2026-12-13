@@ -155,7 +155,7 @@ def apply_adaptive_detection(
         uniq_ports = float(row.get("unique_destination_ports", 0.0))
         src_ip = str(row.get("dominant_src_ip", row.get("src_ip", "")) or "")
 
-        # 1. Phase 4 behavioral rule check (PORT_SCAN, BRUTE_FORCE, DOS_FLOOD, or IForest fallback)
+        # 1. Behavioral rule check (PORT_SCAN, BRUTE_FORCE, DOS_FLOOD, or IForest fallback)
         base_dtype, base_sev, base_reason, base_flagged = evaluate_window_rules(
             row,
             threshold=config.iforest_threshold,
@@ -219,7 +219,7 @@ def apply_adaptive_detection(
                 sev = "NONE"
                 reason = f"Below adaptive ensemble threshold (conf={confidence:.3f} < {config.ml_prob_threshold:.2f})"
         else:
-            # Unsupervised / packet-hybrid fallback preserves Phase 4 precision
+            # Unsupervised / packet-hybrid fallback preserves behavioral-rule precision
             flagged = base_flagged
             dtype = base_dtype
             sev = base_sev

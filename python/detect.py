@@ -1,10 +1,9 @@
-"""Integration layer connecting Phase 1 packets.csv to Phase 2 ML + Phase 4 hybrid detection."""
+"""Integration layer connecting packet-level CSVs to Isolation Forest ML + hybrid behavioral detection."""
 
 from __future__ import annotations
 
 import sys
 import time
-from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
@@ -13,11 +12,13 @@ import pandas as pd
 try:
     from python.adaptive_detection import AdaptiveConfig, apply_adaptive_detection
     from python.advanced_detection import apply_hybrid_detection, extract_packet_window_context
+    from python.common import format_utc_iso
     from python.feature_extraction import extract_features_from_packets
     from python.predict import load_model_artifacts, predict_windows
 except ModuleNotFoundError:
     from adaptive_detection import AdaptiveConfig, apply_adaptive_detection
     from advanced_detection import apply_hybrid_detection, extract_packet_window_context
+    from common import format_utc_iso
     from feature_extraction import extract_features_from_packets
     from predict import load_model_artifacts, predict_windows
 
@@ -31,11 +32,6 @@ REQUIRED_PACKET_COLUMNS = (
 )
 
 DEFAULT_CHUNK_SIZE = 50_000
-
-
-def format_utc_iso(epoch_seconds: float) -> str:
-    """Format a Unix epoch timestamp as an explicit UTC ISO-8601 string."""
-    return datetime.fromtimestamp(float(epoch_seconds), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def _filter_valid_packet_rows(raw_df: pd.DataFrame) -> tuple[pd.DataFrame, int]:
@@ -58,13 +54,16 @@ def _filter_valid_packet_rows(raw_df: pd.DataFrame) -> tuple[pd.DataFrame, int]:
     return raw_df.loc[valid_mask].reset_index(drop=True), skipped_rows
 
 
-def validate_and_load_packets_csv(packets_csv: Path) -> tuple[pd.DataFrame, int]:
+def validate_and_load_packets_csv(
+    packets_csv: Path,
+    usecols: list[str] | None = None,
+) -> tuple[pd.DataFrame, int]:
     """Load packets.csv, validate schema, and filter malformed rows."""
     if not packets_csv.exists():
         raise FileNotFoundError(f"Input file not found: {packets_csv}")
 
     try:
-        raw_df = pd.read_csv(packets_csv)
+        raw_df = pd.read_csv(packets_csv, usecols=usecols)
     except pd.errors.EmptyDataError:
         return pd.DataFrame(columns=REQUIRED_PACKET_COLUMNS), 0
 
@@ -108,7 +107,7 @@ def _score_aggregated_windows(
     use_advanced: bool,
     adaptive: bool = True,
 ) -> pd.DataFrame:
-    """Run Isolation Forest and Phase 4/5 hybrid + adaptive classification on aggregated windows."""
+    """Run Isolation Forest and hybrid + adaptive classification on aggregated windows."""
     preds = predict_windows(windows_df, preprocessor, model, threshold=threshold)
     if use_advanced:
         preds = apply_hybrid_detection(preds, packet_context_df=None, threshold=threshold)
@@ -176,9 +175,9 @@ def detect_from_packets_csv(
     chunk_size: int = DEFAULT_CHUNK_SIZE,
 ) -> dict:
     """
-    Run schema validation, streaming chunked window aggregation, ML inference, and Phase 4 hybrid rules.
+    Run schema validation, streaming chunked window aggregation, ML inference, and hybrid behavioral rules.
 
-    Maintains backward compatibility with Phase 3 callers while bounding memory on large CSVs.
+    Maintains backward compatibility with legacy callers while bounding memory on large CSVs.
     """
     t0 = time.perf_counter()
     if not packets_csv.exists():
@@ -253,27 +252,26 @@ def detect_from_packets_csv(
             carry_df = combined
 
     if unsorted_detected:
-        valid_full, total_skipped_rows = validate_and_load_packets_csv(packets_csv)
+        valid_full, total_skipped_rows = validate_and_load_packets_csv(packets_csv, usecols=use_cols)
         total_rows_read = int(len(valid_full) + total_skipped_rows)
-        if valid_full.empty:
-            preds = _empty_predictions_frame(expected_features)
-        else:
-            all_windows = _extract_batch_windows(valid_full, expected_features, window_seconds, use_advanced)
-            preds = _score_aggregated_windows(
-                all_windows, preprocessor, model, window_seconds, threshold, use_advanced, adaptive=adaptive
-            )
+        all_windows = (
+            _extract_batch_windows(valid_full, expected_features, window_seconds, use_advanced)
+            if not valid_full.empty
+            else pd.DataFrame()
+        )
     else:
         if not carry_df.empty:
             window_batches.append(
                 _extract_batch_windows(carry_df, expected_features, window_seconds, use_advanced)
             )
-        if window_batches:
-            all_windows = pd.concat(window_batches, ignore_index=True)
-            preds = _score_aggregated_windows(
-                all_windows, preprocessor, model, window_seconds, threshold, use_advanced, adaptive=adaptive
-            )
-        else:
-            preds = _empty_predictions_frame(expected_features)
+        all_windows = pd.concat(window_batches, ignore_index=True) if window_batches else pd.DataFrame()
+
+    if all_windows.empty:
+        preds = _empty_predictions_frame(expected_features)
+    else:
+        preds = _score_aggregated_windows(
+            all_windows, preprocessor, model, window_seconds, threshold, use_advanced, adaptive=adaptive
+        )
 
     anomalous_count = int((preds["prediction"] == "ANOMALOUS").sum()) if not preds.empty else 0
     normal_count = int((preds["prediction"] == "NORMAL").sum()) if not preds.empty else 0
@@ -309,7 +307,7 @@ def main(argv: list[str] | None = None) -> int:
     preds: pd.DataFrame = res["predictions"]
     print(
         f"Score convention: IsolationForest decision_function "
-        f"(< {res['threshold']:.4f} => ANOMALOUS) + Phase 4 hybrid behavioral rules"
+        f"(< {res['threshold']:.4f} => ANOMALOUS) + hybrid behavioral rules"
     )
     if preds.empty:
         print("No valid traffic windows found.")

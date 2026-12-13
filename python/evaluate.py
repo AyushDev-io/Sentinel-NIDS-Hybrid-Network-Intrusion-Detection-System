@@ -1,10 +1,8 @@
-"""Evaluate Phase 2 baseline and Phase 4 hybrid detection + performance benchmarks."""
+"""Evaluate baseline Isolation Forest, hybrid behavioral detection, and performance benchmarks."""
 
 from __future__ import annotations
 
 import json
-import socket
-import struct
 import subprocess
 import tempfile
 import time
@@ -16,10 +14,12 @@ from sklearn.metrics import accuracy_score, confusion_matrix, f1_score, precisio
 
 try:
     from python.advanced_detection import apply_hybrid_detection
+    from python.common import build_eth_ipv4_packet, write_pcap
     from python.detect import detect_from_packets_csv
     from python.predict import clear_artifact_cache, load_model_artifacts, predict_windows
 except ModuleNotFoundError:
     from advanced_detection import apply_hybrid_detection
+    from common import build_eth_ipv4_packet, write_pcap
     from detect import detect_from_packets_csv
     from predict import clear_artifact_cache, load_model_artifacts, predict_windows
 
@@ -125,7 +125,7 @@ def evaluate_model(processed_dir: Path, models_dir: Path, reports_dir: Path) -> 
     (reports_dir / "evaluation_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
 
     md_lines = [
-        "# Phase 2 Evaluation Report",
+        "# Baseline Isolation Forest Evaluation Report",
         "",
         "## Held-Out Day 2 Evaluation (`03-11_Portmap`, 1s windows)",
         f"- Total test samples: `{day2_metrics['total_samples']}` (`{day2_metrics['normal_samples']}` benign, `{day2_metrics['attack_samples']}` attack)",
@@ -156,86 +156,60 @@ def evaluate_model(processed_dir: Path, models_dir: Path, reports_dir: Path) -> 
     return report
 
 
-def _build_eth_ipv4_packet(proto: int, src: str, dst: str, sport: int, dport: int, payload_len: int) -> bytes:
-    eth = b"\x00" * 12 + struct.pack("!H", 0x0800)
-    if proto == 6:
-        l4 = struct.pack("!HHIIHHHH", sport, dport, 1, 0, 0x5010, 65535, 0, 0) + (b"T" * payload_len)
-    else:
-        l4 = struct.pack("!HHHH", sport, dport, 8 + payload_len, 0) + (b"U" * payload_len)
-    ip = struct.pack(
-        "!BBHHHBBH4s4s",
-        0x45,
-        0,
-        20 + len(l4),
-        1,
-        0,
-        64,
-        proto,
-        0,
-        socket.inet_aton(src),
-        socket.inet_aton(dst),
-    )
-    return eth + ip + l4
-
-
 def run_synthetic_pcap_benchmark(analyzer_exe: Path, models_dir: Path) -> dict:
-    """Build a 40-second multi-scenario .pcap, parse via C++ analyzer, and score Phase 4 rules."""
+    """Build a 40-second multi-scenario .pcap, parse via C++ analyzer, and score hybrid rules."""
     if not analyzer_exe.exists():
         return {"skipped": True, "reason": f"Missing binary {analyzer_exe}"}
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
-        pcap_path = tmp_dir / "phase4_benchmark.pcap"
+        pcap_path = tmp_dir / "hybrid_benchmark.pcap"
         out_dir = tmp_dir / "cpp_out"
 
         base_ts = 1700001000
         window_labels: dict[int, str] = {}
+        records: list[tuple[int, int, bytes]] = []
 
-        with pcap_path.open("wb") as f:
-            f.write(struct.pack("<IHHIIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1))
+        # 0..9s: BENIGN mixed HTTP/HTTPS/DNS normal traffic (6 pkt/s across 3 hosts)
+        for s in range(10):
+            ts = base_ts + s
+            window_labels[ts] = "BENIGN"
+            for i in range(6):
+                pkt = build_eth_ipv4_packet(
+                    6 if i % 2 == 0 else 17,
+                    f"192.168.1.{10 + (i % 3)}",
+                    f"10.0.0.{20 + (i % 3)}",
+                    40000 + i,
+                    443 if i % 2 == 0 else 53,
+                    120,
+                )
+                records.append((ts, i * 10000, pkt))
 
-            # 0..9s: BENIGN mixed HTTP/HTTPS/DNS normal traffic (6 pkt/s across 3 hosts)
-            for s in range(10):
-                ts = base_ts + s
-                window_labels[ts] = "BENIGN"
-                for i in range(6):
-                    pkt = _build_eth_ipv4_packet(
-                        6 if i % 2 == 0 else 17,
-                        f"192.168.1.{10 + (i % 3)}",
-                        f"10.0.0.{20 + (i % 3)}",
-                        40000 + i,
-                        443 if i % 2 == 0 else 53,
-                        120,
-                    )
-                    f.write(struct.pack("<IIII", ts, i * 10000, len(pkt), len(pkt)))
-                    f.write(pkt)
+        # 10..19s: PORT_SCAN (1 source probing 25 sequential ports per second)
+        for s in range(10, 20):
+            ts = base_ts + s
+            window_labels[ts] = "PORT_SCAN"
+            for p in range(25):
+                pkt = build_eth_ipv4_packet(6, "192.168.1.90", "10.0.0.50", 55000 + p, 1000 + p, 0)
+                records.append((ts, p * 5000, pkt))
 
-            # 10..19s: PORT_SCAN (1 source probing 25 sequential ports per second)
-            for s in range(10, 20):
-                ts = base_ts + s
-                window_labels[ts] = "PORT_SCAN"
-                for p in range(25):
-                    pkt = _build_eth_ipv4_packet(6, "192.168.1.90", "10.0.0.50", 55000 + p, 1000 + p, 0)
-                    f.write(struct.pack("<IIII", ts, p * 5000, len(pkt), len(pkt)))
-                    f.write(pkt)
+        # 20..29s: BRUTE_FORCE (1 source sending 30 TCP packets/s to SSH port 22)
+        for s in range(20, 30):
+            ts = base_ts + s
+            window_labels[ts] = "BRUTE_FORCE"
+            for i in range(30):
+                pkt = build_eth_ipv4_packet(6, "192.168.1.77", "10.0.0.10", 51000 + i, 22, 16)
+                records.append((ts, i * 5000, pkt))
 
-            # 20..29s: BRUTE_FORCE (1 source sending 30 TCP packets/s to SSH port 22)
-            for s in range(20, 30):
-                ts = base_ts + s
-                window_labels[ts] = "BRUTE_FORCE"
-                for i in range(30):
-                    pkt = _build_eth_ipv4_packet(6, "192.168.1.77", "10.0.0.10", 51000 + i, 22, 16)
-                    f.write(struct.pack("<IIII", ts, i * 5000, len(pkt), len(pkt)))
-                    f.write(pkt)
+        # 30..39s: DOS_FLOOD (1500 UDP packets/s to port 53)
+        flood_pkt = build_eth_ipv4_packet(17, "192.168.1.50", "10.0.0.99", 12345, 53, 500)
+        for s in range(30, 40):
+            ts = base_ts + s
+            window_labels[ts] = "DOS_FLOOD"
+            for i in range(1500):
+                records.append((ts, i * 500, flood_pkt))
 
-            # 30..39s: DOS_FLOOD (1500 UDP packets/s to port 53)
-            flood_pkt = _build_eth_ipv4_packet(17, "192.168.1.50", "10.0.0.99", 12345, 53, 500)
-            for s in range(30, 40):
-                ts = base_ts + s
-                window_labels[ts] = "DOS_FLOOD"
-                for i in range(1500):
-                    f.write(struct.pack("<IIII", ts, i * 500, len(flood_pkt), len(flood_pkt)))
-                    f.write(flood_pkt)
+        write_pcap(pcap_path, records)
 
         proc = subprocess.run([str(analyzer_exe), str(pcap_path), str(out_dir)], capture_output=True, text=True, check=False)
         if proc.returncode != 0:
@@ -263,6 +237,27 @@ def run_synthetic_pcap_benchmark(analyzer_exe: Path, models_dir: Path) -> dict:
         }
 
 
+def _build_synthetic_packets_csv(csv_path: Path, n_rows: int, n_windows: int) -> pd.DataFrame:
+    rows_per_win = n_rows // n_windows
+    ts_vals = [1700000000.0 + (i // rows_per_win) + (i % rows_per_win) * 0.001 for i in range(n_rows)]
+    df = pd.DataFrame(
+        {
+            "packet_index": range(1, n_rows + 1),
+            "timestamp": ts_vals,
+            "packet_size": [64 + (i % 512) for i in range(n_rows)],
+            "captured_size": [64 + (i % 512) for i in range(n_rows)],
+            "src_ip": [f"192.168.1.{(i % 20) + 1}" for i in range(n_rows)],
+            "dst_ip": [f"10.0.0.{(i % 10) + 1}" for i in range(n_rows)],
+            "src_port": [40000 + (i % 1000) for i in range(n_rows)],
+            "dst_port": [443 if i % 3 else 53 for i in range(n_rows)],
+            "protocol": ["TCP" if i % 3 else "UDP" for i in range(n_rows)],
+            "truncated": ["false"] * n_rows,
+        }
+    )
+    df.to_csv(csv_path, index=False)
+    return df
+
+
 def run_performance_benchmark(models_dir: Path, n_rows: int = 150_000, n_windows: int = 300) -> dict:
     """Measure real cold/warm artifact load times and full vs chunked CSV detection speed/memory."""
     clear_artifact_cache()
@@ -277,23 +272,7 @@ def run_performance_benchmark(models_dir: Path, n_rows: int = 150_000, n_windows
 
     with tempfile.TemporaryDirectory() as tmp:
         csv_path = Path(tmp) / "perf_packets.csv"
-        rows_per_win = n_rows // n_windows
-        ts_vals = [1700000000.0 + (i // rows_per_win) + (i % rows_per_win) * 0.001 for i in range(n_rows)]
-        df = pd.DataFrame(
-            {
-                "packet_index": range(1, n_rows + 1),
-                "timestamp": ts_vals,
-                "packet_size": [64 + (i % 512) for i in range(n_rows)],
-                "captured_size": [64 + (i % 512) for i in range(n_rows)],
-                "src_ip": [f"192.168.1.{(i % 20) + 1}" for i in range(n_rows)],
-                "dst_ip": [f"10.0.0.{(i % 10) + 1}" for i in range(n_rows)],
-                "src_port": [40000 + (i % 1000) for i in range(n_rows)],
-                "dst_port": [443 if i % 3 else 53 for i in range(n_rows)],
-                "protocol": ["TCP" if i % 3 else "UDP" for i in range(n_rows)],
-                "truncated": ["false"] * n_rows,
-            }
-        )
-        df.to_csv(csv_path, index=False)
+        _build_synthetic_packets_csv(csv_path, n_rows, n_windows)
         csv_mb = csv_path.stat().st_size / (1024.0 * 1024.0)
 
         # Full single-shot load
@@ -328,8 +307,8 @@ def run_performance_benchmark(models_dir: Path, n_rows: int = 150_000, n_windows
     }
 
 
-def evaluate_phase4(root_dir: Path) -> dict:
-    """Run all Phase 4 detection, synthetic PCAP replay, and performance benchmarks."""
+def evaluate_hybrid_detection(root_dir: Path) -> dict:
+    """Run hybrid behavioral detection, synthetic PCAP replay, and performance benchmarks."""
     processed_dir = root_dir / "data" / "processed"
     models_dir = root_dir / "models"
     reports_dir = root_dir / "reports"
@@ -361,8 +340,8 @@ def evaluate_phase4(root_dir: Path) -> dict:
             "total_windows": total,
             "baseline_detected": base_det,
             "baseline_recall": float(base_det / total) if total > 0 else 0.0,
-            "phase4_detected": hyb_det,
-            "phase4_recall": float(hyb_det / total) if total > 0 else 0.0,
+            "hybrid_detected": hyb_det,
+            "hybrid_recall": float(hyb_det / total) if total > 0 else 0.0,
             "detection_types": {str(k): int(v) for k, v in grp["detection_type"].value_counts().items()},
         }
 
@@ -375,16 +354,16 @@ def evaluate_phase4(root_dir: Path) -> dict:
     results = {
         "cic_ddos2019_held_out_day2_portmap": {
             "baseline_isolation_forest": day2_base_metrics,
-            "phase4_hybrid_detector": day2_hybrid_metrics,
-            "phase4_detection_types": {str(k): int(v) for k, v in day2_hybrid["detection_type"].value_counts().items()},
-            "phase4_severities": {str(k): int(v) for k, v in day2_hybrid["severity"].value_counts().items()},
+            "hybrid_detector": day2_hybrid_metrics,
+            "hybrid_detection_types": {str(k): int(v) for k, v in day2_hybrid["detection_type"].value_counts().items()},
+            "hybrid_severities": {str(k): int(v) for k, v in day2_hybrid["severity"].value_counts().items()},
         },
         "cic_ddos2019_unseen_day1_attacks": {
             "total_attack_windows": int(len(day1_hybrid)),
             "baseline_detected": int(day1_base["predicted_is_attack"].sum()),
             "baseline_recall": float(day1_base["predicted_is_attack"].mean()) if not day1_base.empty else 0.0,
-            "phase4_detected": int(day1_hybrid["predicted_is_attack"].sum()),
-            "phase4_recall": float(day1_hybrid["predicted_is_attack"].mean()) if not day1_hybrid.empty else 0.0,
+            "hybrid_detected": int(day1_hybrid["predicted_is_attack"].sum()),
+            "hybrid_recall": float(day1_hybrid["predicted_is_attack"].mean()) if not day1_hybrid.empty else 0.0,
             "by_window_label": day1_by_label,
         },
         "synthetic_local_pcap_replay_benchmark": pcap_bench,
@@ -392,13 +371,13 @@ def evaluate_phase4(root_dir: Path) -> dict:
     }
 
     reports_dir.mkdir(parents=True, exist_ok=True)
-    (reports_dir / "phase4_evaluation_data.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
+    (reports_dir / "hybrid_evaluation_data.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
     evaluate_model(processed_dir, models_dir, reports_dir)
     return results
 
 
-def run_phase5_performance_benchmark(root_dir: Path, n_rows: int = 150_000, n_windows: int = 300) -> dict:
-    """Measure Phase 5 CPU latency and peak traced memory across adaptive packet and v2 model paths."""
+def run_adaptive_performance_benchmark(root_dir: Path, n_rows: int = 150_000, n_windows: int = 300) -> dict:
+    """Measure adaptive CPU latency and peak traced memory across packet and v2 model paths."""
     import joblib
 
     try:
@@ -419,43 +398,27 @@ def run_phase5_performance_benchmark(root_dir: Path, n_rows: int = 150_000, n_wi
         )
 
     models_dir = root_dir / "models"
-    p5_dir = models_dir / "phase5"
+    v2_dir = models_dir / "v2_candidates"
     load_model_artifacts(models_dir, use_cache=True)
 
     with tempfile.TemporaryDirectory() as tmp:
-        csv_path = Path(tmp) / "perf_p5.csv"
-        rows_per_win = n_rows // n_windows
-        ts_vals = [1700000000.0 + (i // rows_per_win) + (i % rows_per_win) * 0.001 for i in range(n_rows)]
-        df = pd.DataFrame(
-            {
-                "packet_index": range(1, n_rows + 1),
-                "timestamp": ts_vals,
-                "packet_size": [64 + (i % 512) for i in range(n_rows)],
-                "captured_size": [64 + (i % 512) for i in range(n_rows)],
-                "src_ip": [f"192.168.1.{(i % 20) + 1}" for i in range(n_rows)],
-                "dst_ip": [f"10.0.0.{(i % 10) + 1}" for i in range(n_rows)],
-                "src_port": [40000 + (i % 1000) for i in range(n_rows)],
-                "dst_port": [443 if i % 3 else 53 for i in range(n_rows)],
-                "protocol": ["TCP" if i % 3 else "UDP" for i in range(n_rows)],
-                "truncated": ["false"] * n_rows,
-            }
-        )
-        df.to_csv(csv_path, index=False)
+        csv_path = Path(tmp) / "perf_adaptive.csv"
+        df = _build_synthetic_packets_csv(csv_path, n_rows, n_windows)
 
-        # 1. Phase 4 baseline chunked (adaptive=False)
+        # 1. Hybrid baseline chunked (adaptive=False)
         tracemalloc.start()
         t0 = time.perf_counter()
         detect_from_packets_csv(csv_path, models_dir, use_advanced=True, adaptive=False, chunk_size=25_000)
-        p4_ms = (time.perf_counter() - t0) * 1000.0
-        _, p4_peak = tracemalloc.get_traced_memory()
+        hyb_ms = (time.perf_counter() - t0) * 1000.0
+        _, hyb_peak = tracemalloc.get_traced_memory()
         tracemalloc.stop()
 
-        # 2. Phase 5 adaptive chunked (adaptive=True)
+        # 2. Adaptive chunked (adaptive=True)
         tracemalloc.start()
         t1 = time.perf_counter()
         detect_from_packets_csv(csv_path, models_dir, use_advanced=True, adaptive=True, chunk_size=25_000)
-        p5_ms = (time.perf_counter() - t1) * 1000.0
-        _, p5_peak = tracemalloc.get_traced_memory()
+        adapt_ms = (time.perf_counter() - t1) * 1000.0
+        _, adapt_peak = tracemalloc.get_traced_memory()
         tracemalloc.stop()
 
         # 3. v2_common_window packet extraction benchmark (26 features on 150k packets)
@@ -467,11 +430,11 @@ def run_phase5_performance_benchmark(root_dir: Path, n_rows: int = 150_000, n_wi
         tracemalloc.stop()
         assert len(v2_pkt) == n_windows
 
-    # 4. Phase 5 v2_window_rich ensemble scoring latency on Day 2 (929 windows)
+    # 4. v2_window_rich ensemble scoring latency on Day 2 (929 windows)
     d2_raw = load_rich_cic_csv(root_dir / "data" / "raw" / "03-11_Portmap.csv")
     d2_win = extract_v2_window_features_from_flows(d2_raw, include_flags=True)
-    rf_w = joblib.load(p5_dir / "rf_v2_window_rich.joblib")
-    hgb_w = joblib.load(p5_dir / "hgb_v2_window_rich.joblib")
+    rf_w = joblib.load(v2_dir / "rf_v2_window_rich.joblib")
+    hgb_w = joblib.load(v2_dir / "hgb_v2_window_rich.joblib")
 
     x_d2 = d2_win[V2_WINDOW_RICH_COLUMNS].to_numpy()
     tracemalloc.start()
@@ -485,12 +448,12 @@ def run_phase5_performance_benchmark(root_dir: Path, n_rows: int = 150_000, n_wi
     perf = {
         "benchmark_rows": n_rows,
         "benchmark_windows": n_windows,
-        "phase4_chunked_ms": round(p4_ms, 2),
-        "phase4_chunked_peak_mib": round(p4_peak / (1024.0 * 1024.0), 2),
-        "phase5_adaptive_chunked_ms": round(p5_ms, 2),
-        "phase5_adaptive_chunked_peak_mib": round(p5_peak / (1024.0 * 1024.0), 2),
-        "phase5_adaptive_overhead_ms": round(p5_ms - p4_ms, 2),
-        "phase5_adaptive_throughput_rows_per_sec": round(n_rows / (p5_ms / 1000.0), 1),
+        "hybrid_chunked_ms": round(hyb_ms, 2),
+        "hybrid_chunked_peak_mib": round(hyb_peak / (1024.0 * 1024.0), 2),
+        "adaptive_chunked_ms": round(adapt_ms, 2),
+        "adaptive_chunked_peak_mib": round(adapt_peak / (1024.0 * 1024.0), 2),
+        "adaptive_overhead_ms": round(adapt_ms - hyb_ms, 2),
+        "adaptive_throughput_rows_per_sec": round(n_rows / (adapt_ms / 1000.0), 1),
         "v2_common_packet_extract_150k_ms": round(v2_extract_ms, 2),
         "v2_common_packet_extract_peak_mib": round(v2_extract_peak / (1024.0 * 1024.0), 2),
         "v2_window_rich_ensemble_929w_ms": round(ens_ms, 2),
@@ -499,12 +462,12 @@ def run_phase5_performance_benchmark(root_dir: Path, n_rows: int = 150_000, n_wi
     }
     reports_dir = root_dir / "reports"
     reports_dir.mkdir(parents=True, exist_ok=True)
-    (reports_dir / "phase5_performance_data.json").write_text(json.dumps(perf, indent=2), encoding="utf-8")
+    (reports_dir / "adaptive_performance_data.json").write_text(json.dumps(perf, indent=2), encoding="utf-8")
     return perf
 
 
-def run_phase6_streaming_benchmark(root_dir: Path, n_windows: int = 100, pkts_per_window: int = 500) -> dict:
-    """Measure Phase 6 sustained streaming latency, bounded memory, and 3-layer detection."""
+def run_streaming_performance_benchmark(root_dir: Path, n_windows: int = 100, pkts_per_window: int = 500) -> dict:
+    """Measure sustained streaming latency, bounded memory, and 3-layer detection."""
     import numpy as np
 
     try:
@@ -525,14 +488,13 @@ def run_phase6_streaming_benchmark(root_dir: Path, n_windows: int = 100, pkts_pe
         db_path = tmp_dir / "stream.db"
 
         # 1. Sustained 50,000-packet stream (100s) measuring latency & bounded memory
-        frame = _build_eth_ipv4_packet(6, "192.168.1.10", "10.0.0.5", 45000, 443, 120)
-        with pcap_path.open("wb") as f:
-            f.write(struct.pack("<IHHIIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1))
-            for sec in range(n_windows):
-                ts = 1700002000 + sec
-                for i in range(pkts_per_window):
-                    f.write(struct.pack("<IIII", ts, i * 1000, len(frame), len(frame)))
-                    f.write(frame)
+        frame = build_eth_ipv4_packet(6, "192.168.1.10", "10.0.0.5", 45000, 443, 120)
+        records = [
+            (1700002000 + sec, i * 1000, frame)
+            for sec in range(n_windows)
+            for i in range(pkts_per_window)
+        ]
+        write_pcap(pcap_path, records)
 
         # 1a. Sustained 50,000-packet stream (100s) timing & latency pass (no tracemalloc hook)
         runner = StreamingDetectionRunner(
@@ -633,7 +595,7 @@ def run_phase6_streaming_benchmark(root_dir: Path, n_windows: int = 100, pkts_pe
     out = {"sustained_streaming_benchmark": sustained, "three_layer_simulated_stream": layer_summary}
     reports_dir = root_dir / "reports"
     reports_dir.mkdir(parents=True, exist_ok=True)
-    (reports_dir / "phase6_performance_data.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
+    (reports_dir / "streaming_performance_data.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
     return out
 
 
@@ -641,10 +603,10 @@ if __name__ == "__main__":
     import sys
 
     root = Path(__file__).resolve().parent.parent
-    if "--phase5-perf" in sys.argv:
-        rep = run_phase5_performance_benchmark(root)
-    elif "--phase6-perf" in sys.argv:
-        rep = run_phase6_streaming_benchmark(root)
+    if "--adaptive-perf" in sys.argv:
+        rep = run_adaptive_performance_benchmark(root)
+    elif "--streaming-perf" in sys.argv:
+        rep = run_streaming_performance_benchmark(root)
     else:
-        rep = evaluate_phase4(root)
+        rep = evaluate_hybrid_detection(root)
     print(json.dumps(rep, indent=2))

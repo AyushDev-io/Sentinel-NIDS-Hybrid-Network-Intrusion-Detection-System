@@ -1,5 +1,3 @@
-import socket
-import struct
 import subprocess
 from pathlib import Path
 
@@ -7,6 +5,7 @@ import pandas as pd
 import pytest
 
 from python.alert_storage import get_recent_alerts
+from python.common import build_eth_ipv4_udp, write_pcap
 from python.detect import detect_from_packets_csv
 from python.feature_extraction import FEATURE_COLUMNS
 from python.main import main as cli_main
@@ -26,7 +25,7 @@ def test_model_artifacts_load_and_match_feature_order() -> None:
     assert getattr(model, "n_features_in_", None) == len(FEATURE_COLUMNS)
 
 
-def test_detect_phase1_smoke_sample() -> None:
+def test_detect_sample_packets_smoke() -> None:
     res = detect_from_packets_csv(ROOT_DIR / "data" / "output" / "packets.csv", MODELS_DIR)
     assert res["windows_processed"] == 5
     assert res["normal_count"] + res["anomalous_count"] == 5
@@ -71,32 +70,9 @@ def test_normal_not_stored_and_anomalous_stored_via_local_pcap_replay(tmp_path: 
     cpp_out = tmp_path / "cpp_out"
     db_path = tmp_path / "alerts.db"
 
-    eth_ipv4_hdr = b"\x00" * 12 + struct.pack("!H", 0x0800)
-    udp_payload = struct.pack("!HHHH", 12345, 53, 508, 0) + b"A" * 500
-    ip_hdr = struct.pack(
-        "!BBHHHBBH4s4s",
-        0x45,
-        0,
-        20 + len(udp_payload),
-        1,
-        0,
-        64,
-        17,
-        0,
-        socket.inet_aton("192.168.1.50"),
-        socket.inet_aton("10.0.0.99"),
-    )
-    frame = eth_ipv4_hdr + ip_hdr + udp_payload
-
-    with pcap_path.open("wb") as f:
-        f.write(struct.pack("<IHHIIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1))
-        # Quiet second (1 packet -> expected NORMAL)
-        f.write(struct.pack("<IIII", 1700000100, 100000, len(frame), len(frame)))
-        f.write(frame)
-        # Burst second (1500 UDP packets in 1s -> expected ANOMALOUS)
-        for i in range(1500):
-            f.write(struct.pack("<IIII", 1700000105, i * 500, len(frame), len(frame)))
-            f.write(frame)
+    frame = build_eth_ipv4_udp("192.168.1.50", "10.0.0.99", 12345, 53, payload=500, payload_byte=b"A")
+    records = [(1700000100, 100000, frame)] + [(1700000105, i * 500, frame) for i in range(1500)]
+    write_pcap(pcap_path, records)
 
     proc = subprocess.run([str(ANALYZER_EXE), str(pcap_path), str(cpp_out)], capture_output=True, text=True, check=False)
     assert proc.returncode == 0, proc.stderr
@@ -128,7 +104,7 @@ def test_cli_alerts_retrieval_empty_and_populated(tmp_path: Path, capsys: pytest
     assert rc_empty == 0
     assert "No stored alerts found" in capsys.readouterr().out
 
-    # Run Phase 1 sample.csv (all NORMAL -> still 0 alerts in DB)
+    # Run sample packets.csv (all NORMAL -> still 0 alerts in DB)
     rc_normal = cli_main(
         [
             str(ROOT_DIR / "data" / "output" / "packets.csv"),

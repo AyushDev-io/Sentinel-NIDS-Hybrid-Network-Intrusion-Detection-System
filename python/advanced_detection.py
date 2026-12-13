@@ -1,4 +1,4 @@
-"""Phase 4 Hybrid Detection Engine: combines Isolation Forest ML scores with behavioral rules."""
+"""Hybrid Detection Engine: combines Isolation Forest ML scores with behavioral rules."""
 
 from __future__ import annotations
 
@@ -40,6 +40,21 @@ class DetectionConfig:
 DEFAULT_CONFIG = DetectionConfig()
 
 
+def _top_value_per_window(df: pd.DataFrame, col: str) -> tuple[pd.Series, pd.Series]:
+    """Return (dominant_value_by_window, count_by_window) with deterministic tie-breaking."""
+    if df.empty:
+        return pd.Series(dtype=object), pd.Series(dtype=float)
+    top = (
+        df.groupby(["window_start", col], sort=False)
+        .size()
+        .reset_index(name="cnt")
+        .sort_values(["window_start", "cnt", col], ascending=[True, False, True])
+        .drop_duplicates("window_start")
+        .set_index("window_start")
+    )
+    return top[col], top["cnt"].astype(float)
+
+
 def extract_packet_window_context(packets_df: pd.DataFrame, window_seconds: float = 1.0) -> pd.DataFrame:
     """
     Extract per-window IP, port, and protocol behavioral context from packet-level records.
@@ -79,64 +94,25 @@ def extract_packet_window_context(packets_df: pd.DataFrame, window_seconds: floa
     work["dst_port_int"] = np.where(valid_port, work["dst_port"].fillna(-1), -1).astype(np.int32)
     work["is_auth_port"] = work["dst_port_int"].isin(AUTH_SENSITIVE_PORTS)
 
-    # Pre-aggregate fast vectorized counts instead of slow Python row loops per packet.
-    win_proto = (
-        work.groupby(["window_start", "protocol"], sort=False)
-        .size()
-        .reset_index(name="cnt")
-        .sort_values(["window_start", "cnt", "protocol"], ascending=[True, False, True])
-        .drop_duplicates("window_start")
-        .set_index("window_start")["protocol"]
-    )
-
-    non_empty_src = work.loc[work["src_ip"] != ""]
-    if non_empty_src.empty:
-        dom_src = pd.Series(dtype=str)
-        max_src_pkts = pd.Series(dtype=float)
-    else:
-        src_counts = non_empty_src.groupby(["window_start", "src_ip"], sort=False).size().reset_index(name="cnt")
-        src_top = src_counts.sort_values(["window_start", "cnt", "src_ip"], ascending=[True, False, True]).drop_duplicates("window_start")
-        dom_src = src_top.set_index("window_start")["src_ip"]
-        max_src_pkts = src_top.set_index("window_start")["cnt"].astype(float)
-
-    non_empty_dst = work.loc[work["dst_ip"] != ""]
-    if non_empty_dst.empty:
-        dom_dst = pd.Series(dtype=str)
-    else:
-        dst_counts = non_empty_dst.groupby(["window_start", "dst_ip"], sort=False).size().reset_index(name="cnt")
-        dom_dst = (
-            dst_counts.sort_values(["window_start", "cnt", "dst_ip"], ascending=[True, False, True])
-            .drop_duplicates("window_start")
-            .set_index("window_start")["dst_ip"]
-        )
+    win_proto, _ = _top_value_per_window(work, "protocol")
+    dom_src, max_src_pkts = _top_value_per_window(work.loc[work["src_ip"] != ""], "src_ip")
+    dom_dst, _ = _top_value_per_window(work.loc[work["dst_ip"] != ""], "dst_ip")
 
     valid_ports_df = work.loc[work["dst_port_int"] >= 0]
-    if valid_ports_df.empty:
-        dom_port = pd.Series(dtype=float)
-        dom_port_pkts = pd.Series(dtype=float)
+    dom_port, dom_port_pkts = _top_value_per_window(valid_ports_df, "dst_port_int")
+    dom_port = dom_port.astype(float) if not dom_port.empty else pd.Series(dtype=float)
+
+    src_valid = valid_ports_df.loc[valid_ports_df["src_ip"] != ""]
+    if src_valid.empty:
         max_src_ports = pd.Series(dtype=float)
     else:
-        port_counts = (
-            valid_ports_df.groupby(["window_start", "dst_port_int"], sort=False)
-            .size()
-            .reset_index(name="cnt")
-            .sort_values(["window_start", "cnt", "dst_port_int"], ascending=[True, False, True])
-            .drop_duplicates("window_start")
+        max_src_ports = (
+            src_valid.groupby(["window_start", "src_ip"], sort=False)["dst_port_int"]
+            .nunique()
+            .groupby(level=0)
+            .max()
+            .astype(float)
         )
-        dom_port = port_counts.set_index("window_start")["dst_port_int"].astype(float)
-        dom_port_pkts = port_counts.set_index("window_start")["cnt"].astype(float)
-
-        src_valid = valid_ports_df.loc[valid_ports_df["src_ip"] != ""]
-        if src_valid.empty:
-            max_src_ports = pd.Series(dtype=float)
-        else:
-            max_src_ports = (
-                src_valid.groupby(["window_start", "src_ip"], sort=False)["dst_port_int"]
-                .nunique()
-                .groupby(level=0)
-                .max()
-                .astype(float)
-            )
 
     auth_df = work.loc[work["is_auth_port"]]
     if auth_df.empty:

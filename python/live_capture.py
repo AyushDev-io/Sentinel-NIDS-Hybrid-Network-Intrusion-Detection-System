@@ -7,7 +7,6 @@ import ctypes.util
 import queue
 import socket
 import struct
-import subprocess
 import threading
 import time
 from dataclasses import dataclass
@@ -477,6 +476,14 @@ class WindowsRawSocketCaptureSource(BaseCaptureSource):
                     sock.close()
 
 
+_PCAP_MAGIC_MAP: dict[int, tuple[str, bool]] = {
+    0xA1B2C3D4: ("<", False),
+    0xD4C3B2A1: (">", False),
+    0xA1B23C4D: ("<", True),
+    0x4D3CB2A1: (">", True),
+}
+
+
 def iter_pcap_packets(pcap_path: Path) -> Iterator[CapturedPacket]:
     """Stream packets sequentially from a classic .pcap file with bounded memory."""
     if not pcap_path.exists():
@@ -489,16 +496,10 @@ def iter_pcap_packets(pcap_path: Path) -> Iterator[CapturedPacket]:
         magic_le = struct.unpack("<I", gh[:4])[0]
         if magic_le == 0x0A0D0D0A:
             raise ValueError("PCAPNG is not supported; provide a classic .pcap file.")
-        if magic_le == 0xA1B2C3D4:
-            endian, nano = "<", False
-        elif magic_le == 0xD4C3B2A1:
-            endian, nano = ">", False
-        elif magic_le == 0xA1B23C4D:
-            endian, nano = "<", True
-        elif magic_le == 0x4D3CB2A1:
-            endian, nano = ">", True
-        else:
+        fmt = _PCAP_MAGIC_MAP.get(magic_le)
+        if fmt is None:
             raise ValueError("Invalid PCAP magic number.")
+        endian, nano = fmt
 
         _, ver_maj, ver_min, _, _, _, link_type = struct.unpack(f"{endian}IHHIIII", gh)
         if ver_maj != 2 or ver_min != 4:
