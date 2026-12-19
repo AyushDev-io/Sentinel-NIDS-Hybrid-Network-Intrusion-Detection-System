@@ -1,4 +1,4 @@
-"""Crisp Lucide-style SVG icon library and Sentinel NIDS crest emblem."""
+"""Minimalist inline monochrome SVG icon library and Sentinel NIDS crest emblem."""
 
 from __future__ import annotations
 
@@ -38,7 +38,7 @@ _ICON_BODIES: dict[str, str] = {
 
 
 def get_icon_svg(name: str, *, size: int = 18, color: str = "#2DD4BF", stroke_width: float = 1.9) -> str:
-    """Return an inline Lucide-style SVG string by name."""
+    """Return an inline monochrome SVG string by name."""
     body = _ICON_BODIES.get(name, _ICON_BODIES["activity"])
     return _svg_wrap(body, size=size, color=color, stroke_width=stroke_width)
 

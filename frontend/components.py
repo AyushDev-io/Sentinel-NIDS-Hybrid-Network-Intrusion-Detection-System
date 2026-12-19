@@ -225,8 +225,8 @@ def render_top_header(
     st.markdown(header_html, unsafe_allow_html=True)
 
 
-def render_kpi_grid(cards: list[dict[str, Any]]) -> None:
-    """Render responsive 4-card KPI strip with semantic icons and optional real sparklines."""
+def render_kpi_grid(cards: list[dict[str, Any]], *, columns: int = 4) -> None:
+    """Render responsive 4- or 5-card KPI strip with semantic icons and optional real sparklines."""
     card_blocks: list[str] = []
     for card in cards:
         icon_name = str(card.get("icon", "activity"))
@@ -259,7 +259,65 @@ def render_kpi_grid(cards: list[dict[str, Any]]) -> None:
             "</div>"
         )
 
-    st.markdown(f'<div class="soc-kpi-grid">{"".join(card_blocks)}</div>', unsafe_allow_html=True)
+    grid_cls = "soc-kpi-grid soc-kpi-grid-5" if columns == 5 else "soc-kpi-grid"
+    st.markdown(f'<div class="{grid_cls}">{"".join(card_blocks)}</div>', unsafe_allow_html=True)
+
+
+def render_siem_alert_table(
+    alerts_df: Any,
+    *,
+    parse_layers_fn: Any,
+    new_alert_ids: set[int] | None = None,
+    selected_alert_id: int | None = None,
+    max_rows: int = 100,
+) -> None:
+    """Render a reusable enterprise SIEM alert table with severity pills, layers, and live-arrival highlights."""
+    new_ids = new_alert_ids or set()
+    rows_html: list[str] = []
+    records = alerts_df.head(max_rows).to_dict(orient="records")
+    for row in records:
+        aid = int(row.get("id", 0) or 0)
+        is_new = aid in new_ids
+        is_selected = selected_alert_id is not None and aid == int(selected_alert_id)
+        row_cls = "soc-alert-row-selected" if is_selected else ("soc-alert-row-new" if is_new else "")
+        status_pill = (
+            '<span class="soc-new-pill">NEW</span>'
+            if is_new
+            else '<span class="soc-stored-pill">Stored</span>'
+        )
+        sev_pill = severity_badge_html(str(row.get("severity", "MEDIUM")))
+        dtype = html.escape(str(row.get("detection_type", "ANOMALOUS_BEHAVIOR")))
+        src = html.escape(str(row.get("src_ip") or "N/A"))
+        dst = html.escape(str(row.get("dst_ip") or "—"))
+        score_txt = f"{float(row.get('anomaly_score', 0.0) or 0.0):.4f}"
+        layers_html = layer_badges_html(parse_layers_fn(str(row.get("reason", "")), str(row.get("source", ""))))
+        ts_txt = html.escape(format_timestamp_table(str(row.get("timestamp") or row.get("window_start") or "")))
+        rows_html.append(
+            f'<tr class="{row_cls}">'
+            f'<td class="soc-mono" style="color:{PALETTE["text_muted"]};">#{aid}</td>'
+            f"<td>{status_pill}</td>"
+            f"<td>{sev_pill}</td>"
+            f"<td><strong>{dtype}</strong></td>"
+            f'<td class="soc-mono">{src}</td>'
+            f'<td class="soc-mono">{dst}</td>'
+            f'<td class="soc-mono">{score_txt}</td>'
+            f"<td>{layers_html}</td>"
+            f'<td style="color:{PALETTE["text_secondary"]};">{ts_txt}</td>'
+            "</tr>"
+        )
+
+    table_html = (
+        '<div class="soc-table-wrap" style="max-height:390px;overflow-y:auto;">'
+        '<table class="soc-table">'
+        "<thead><tr>"
+        "<th>ID</th><th>Status</th><th>Severity</th><th>Detection Type</th>"
+        "<th>Source IP</th><th>Destination IP</th><th>Anomaly Score</th><th>Detection Layer</th><th>Timestamp</th>"
+        "</tr></thead>"
+        f"<tbody>{''.join(rows_html)}</tbody>"
+        "</table>"
+        "</div>"
+    )
+    st.markdown(table_html, unsafe_allow_html=True)
 
 
 def render_card_header(
@@ -269,7 +327,7 @@ def render_card_header(
     icon_color: str = "#2DD4BF",
     subtitle: str = "",
 ) -> None:
-    """Render standardized SOC section card header with Lucide icon."""
+    """Render standardized SOC section card header with inline SVG icon."""
     icon_svg = get_icon_svg(icon_name, size=17, color=icon_color, stroke_width=2.0)
     sub_html = f'<span class="soc-card-sub">{html.escape(subtitle)}</span>' if subtitle else ""
     st.markdown(

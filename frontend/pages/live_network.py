@@ -173,14 +173,28 @@ def render_live_network_page(
 
         npcap_ok = bool(caps.get("npcap_installed", False))
         raw_ok = bool(caps.get("raw_socket_available", False))
-        if not npcap_ok and not raw_ok:
+        is_public_cloud = bool(st.session_state.get("nids_public_cloud_mode", False))
+        live_nic_supported = (npcap_ok or raw_ok) and not is_public_cloud
+        mode_options = (
+            ["PCAP Replay Stream (Demo)", "Live NIC Capture"]
+            if live_nic_supported
+            else ["PCAP Replay Stream (Demo)"]
+        )
+        if st.session_state.get("live_mode_select") not in mode_options:
+            st.session_state["live_mode_select"] = mode_options[0]
+
+        if not live_nic_supported:
+            cap_reason = (
+                "Hosted cloud sandboxes disable raw NIC access."
+                if is_public_cloud
+                else "Npcap (<code>wpcap.dll</code>) is not installed and raw sockets require Administrator privileges."
+            )
             st.markdown(
                 f'<div style="padding:0.55rem 0.85rem;border-radius:8px;'
                 f'background:rgba(56,189,248,0.08);border:1px solid rgba(56,189,248,0.28);'
                 f'font-size:0.80rem;color:{PALETTE["text_secondary"]};margin-bottom:0.75rem;">'
-                f'<strong style="color:#7DD3FC;">Host Capture Capability:</strong> Npcap (<code>wpcap.dll</code>) '
-                f"is not installed and raw sockets require Administrator privileges. "
-                f"Hardware NIC capture is disabled cleanly; use <strong>PCAP Replay Stream</strong> below for verified streaming detection."
+                f'<strong style="color:#7DD3FC;">Host Capture Capability:</strong> {cap_reason} '
+                f"Live NIC capture is hidden on this host; use <strong>PCAP Replay Stream</strong> below for verified streaming detection."
                 f"</div>",
                 unsafe_allow_html=True,
             )
@@ -189,9 +203,15 @@ def render_live_network_page(
         with c1:
             mode_choice = st.selectbox(
                 "Capture Mode",
-                ["PCAP Replay Stream (Demo)", "Live NIC Capture"],
+                mode_options,
                 index=0,
                 key="live_mode_select",
+                disabled=not live_nic_supported,
+                help=(
+                    None
+                    if live_nic_supported
+                    else "Live NIC capture requires a local host with Npcap or Administrator raw-socket privileges."
+                ),
             )
         with c2:
             pcap_opts = _discover_pcap_options(paths)
@@ -221,6 +241,43 @@ def render_live_network_page(
                 key="live_window_seconds",
             )
 
+        with st.expander("Upload Custom PCAP Capture (Max 5 MiB)", expanded=False):
+            uploaded_file = st.file_uploader(
+                "Classic libpcap (.pcap)",
+                type=["pcap"],
+                key="live_custom_pcap_upload",
+                help="Validated and analyzed inside your workspace via pure-Python libpcap parsing.",
+            )
+            if uploaded_file is not None and st.button(
+                "Stream Uploaded PCAP",
+                key="live_upload_stream_btn",
+                disabled=is_running,
+                width="stretch",
+            ):
+                try:
+                    saved_pcap = session_mgr.save_uploaded_pcap(
+                        uploaded_file.getvalue(),
+                        filename=uploaded_file.name,
+                    )
+                    session_mgr.start_session(
+                        mode="demo_pcap_replay",
+                        pcap_path=saved_pcap,
+                        max_seconds=float(max_sec),
+                        window_seconds=float(win_sec),
+                        dedup_cooldown=5,
+                        realtime_pacing=True,
+                    )
+                    st.rerun()
+                except Exception as exc:
+                    st.error(str(exc))
+
+        if st.session_state.get("nids_public_cloud_mode"):
+            st.caption(
+                "Public Cloud Sandbox: Isolated per-session SQLite & telemetry workspace seeded from "
+                "multi-attack PCAP traffic. Select 'PCAP Replay Stream (Demo)' or upload a classic .pcap above."
+            )
+
+        capture_error_slot = st.empty()
         b1, b2, b3, b4 = st.columns([1.15, 1.0, 1.0, 1.35], gap="small")
         with b1:
             if st.button(
@@ -252,7 +309,7 @@ def render_live_network_page(
                         )
                     st.rerun()
                 except Exception as exc:
-                    st.error(str(exc))
+                    capture_error_slot.error(str(exc))
 
         with b2:
             if st.button(

@@ -53,7 +53,7 @@ flowchart LR
 | **Layer 2 (Window + ML)** | `WindowLevelDetector` | Scores `1s` windows via `IsolationForest` (`v1_window`, 13f) with behavioral overrides & FP suppression |
 | **Layer 3 (Temporal)** | `TemporalSourceCorrelator` | Tracks cross-window destination-port unions and decaying per-source reputation to catch slow scans |
 | **Live & Fallback Capture** | `python/live_capture.py` | Probes Npcap (`wpcap.dll`) and Windows raw sockets (`SIO_RCVALL`); falls back cleanly to PCAP replay |
-| **SOC Dashboard** | `frontend/app.py` | Multi-page dark Streamlit + Plotly SOC console (Overview, Live Network, Security Alerts, Threat Analysis, System Health, Settings & About) |
+| **SOC Dashboard** | `frontend/app.py` | Multi-page dark Streamlit + Plotly SOC console (Overview, Live Network, Live Security Alerts with incremental SQLite polling & investigation panel, Threat Analysis, System Health, Settings & About) |
 | **UI Telemetry Facade** | `python/ui_service.py` | Read-only SQLite alert queries, bounded live telemetry aggregation, and non-blocking replay/capture session control |
 | **Stdlib HTTP API** | `python/dashboard.py` | Lightweight loopback HTTP JSON endpoints (`/api/status`, `/api/alerts`) and minimal status page |
 | **Hardening** | `predict.py`, `alert_storage.py`, `dashboard.py` | SHA-256 `.joblib` verification, parameterized SQLite queries, loopback binding (`127.0.0.1`), XSS escaping |
@@ -125,13 +125,23 @@ cmake --build build --config Release
 
 ```powershell
 # Sentinel NIDS Streamlit SOC Console (http://127.0.0.1:8501)
-.\.venv\Scripts\python.exe -m streamlit run frontend\app.py
+.\.venv\Scripts\python.exe -m streamlit run frontend\app.py --server.address 127.0.0.1 --server.port 8501
+
+# Preview isolated public-cloud sandbox mode locally (auto-seeded from ui_demo_replay.pcap)
+$env:NIDS_PUBLIC_DEMO="1"; .\.venv\Scripts\python.exe -m streamlit run frontend\app.py
 
 # Lightweight stdlib HTTP monitoring server (http://127.0.0.1:8080)
 .\.venv\Scripts\python.exe python\main.py --dashboard --port 8080
 ```
 
-### 3. CLI Workflows
+### 3. Streamlit Community Cloud Deployment
+
+Sentinel NIDS supports zero-config deployment on **Streamlit Community Cloud** as an interactive PCAP Replay & Forensics demo:
+- **Entrypoint:** `frontend/app.py` (select **Python `3.14`** under **Advanced settings** to match `scikit-learn==1.10.0` in [requirements.txt](requirements.txt)).
+- **Container Startup & Isolation:** When cloud runtime markers are detected (or `NIDS_PUBLIC_DEMO=1`), `app.py` seeds one baseline workspace once per container boot from [data/input/ui_demo_replay.pcap](data/input/ui_demo_replay.pcap) (`2,715` packets -> `3` alerts across `MEDIUM`/`HIGH`/`CRITICAL`) and gives each browser session an isolated temp SQLite/JSON sandbox with `<= 5 MiB` custom classic `.pcap` upload validation and Linux RSS telemetry fallback (`/proc/self/status`).
+- **Model Artifacts Tracked:** Production `v1` artifacts (`models/isolation_forest.joblib` and `models/feature_preprocessor.joblib`) are tracked in Git via [.gitignore](.gitignore) exceptions while `models/v2_candidates/` stays ignored.
+
+### 4. CLI Workflows
 
 ```powershell
 # Extract packets from .pcap (v1 default or --schema v2)
@@ -152,11 +162,11 @@ cmake --build build --config Release
 .\.venv\Scripts\python.exe python\main.py --live --fallback-pcap data\input\sample.pcap --max-seconds 15 --window-seconds 1.0
 ```
 
-### 4. Configuration & Tests
+### 5. Configuration & Tests
 
-- **UI Server & Theme:** [.streamlit/config.toml](.streamlit/config.toml) (`127.0.0.1:8501`, dark theme, headless).
+- **UI Server & Theme:** [.streamlit/config.toml](.streamlit/config.toml) (dark SOC theme, headless, XSRF protection, `10 MiB` upload cap, cloud-portable bind/port).
 - **Thresholds & Paths:** `DetectionConfig` (`python/advanced_detection.py`), `FlowRuleConfig` (`python/multilevel_detector.py`), `models/model_metadata.json`, and CLI flags (`--db`, `--log-file`, `--stats-file`, `--status-file`).
-- **Run Automated Tests (`61` tests):**
+- **Run Automated Tests (`66` tests):**
 
 ```powershell
 .\.venv\Scripts\python.exe -m pytest -v
@@ -168,7 +178,7 @@ cmake --build build --config Release
 
 ```text
 .
-├── .streamlit/config.toml          # Dark SOC theme & loopback server settings
+├── .streamlit/config.toml          # Dark SOC theme & Streamlit Cloud compatible server settings
 ├── cpp/
 │   ├── include/                    # pcap_reader.hpp, traffic_analyzer.hpp
 │   └── src/                        # main.cpp, pcap_reader.cpp, traffic_analyzer.cpp
@@ -178,13 +188,14 @@ cmake --build build --config Release
 ├── frontend/
 │   ├── app.py                      # Streamlit entrypoint & session routing
 │   ├── theme.py                    # Centralized dark SOC design tokens & Plotly theme
-│   ├── icons.py                    # Lucide-style SVG icon set & Sentinel crest
+│   ├── icons.py                    # Inline monochrome SVG icon set & Sentinel crest
 │   ├── components.py               # Reusable KPI cards, headers, charts & status bar
 │   └── pages/                      # overview, live_network, security_alerts, threat_analysis, system_health, settings_about
 ├── models/
-│   ├── isolation_forest.joblib     # Active v1 IsolationForest model & preprocessor
-│   ├── model_metadata.json         # Feature order, hyperparameters & SHA-256 digests
-│   └── v2_candidates/              # RandomForest & HistGradientBoosting v2 artifacts
+│   ├── isolation_forest.joblib     # Active v1 IsolationForest model & preprocessor (tracked)
+│   ├── feature_preprocessor.joblib # Fitted SimpleImputer + StandardScaler pipeline (tracked)
+│   ├── model_metadata.json         # Feature order & hyperparameters
+│   └── v2_candidates/              # RandomForest & HistGradientBoosting v2 artifacts (gitignored)
 ├── python/
 │   ├── main.py                     # Unified offline & streaming CLI
 │   ├── ui_service.py               # Frontend backend facade & CaptureSessionManager
@@ -204,7 +215,7 @@ cmake --build build --config Release
 │   ├── train.py / evaluate.py      # IsolationForest training & benchmark evaluation
 │   └── streaming_validation.py     # Attack, benign FP & stability replay harness
 ├── reports/model_comparison_results.json
-├── tests/                          # 11 pytest suites (59 tests)
+├── tests/                          # 11 pytest suites (66 tests)
 ├── CMakeLists.txt
 └── requirements.txt
 ```
@@ -215,4 +226,4 @@ cmake --build build --config Release
 
 - **Stack:** C++17 (CMake), Python `3.14.6` (`numpy 2.5.5`, `pandas 3.1.2`, `scikit-learn 1.10.0`, `scipy 1.18.1`, `joblib 1.6.0`), `streamlit 1.68.0`, `plotly 7.2.0`, `sqlite3`, `pytest 9.2.0`.
 - **Hardware Capture:** Live NIC capture requires Npcap (`C:\Windows\System32\Npcap\wpcap.dll`) or an elevated Administrator shell (`SIO_RCVALL`); otherwise hardware capture reports unavailable and uses PCAP fallback replay.
-- **Scope & Calibration:** Metadata-only inspection (no DPI); single-user `127.0.0.1` UI; uncalibrated `v1_window` flags `650 pkt/s` synthetic bursty benign downloads (`10/10` FP) due to wire-length vs payload-length shift; `SLOW_SCAN` misses the initial `2/10` warm-up windows; `data/alerts.db` stores `anomaly_score` rather than a dedicated `confidence` column.
+- **Scope & Calibration:** Metadata-only inspection (no DPI); stdlib HTTP API binds strictly to `127.0.0.1` while Streamlit supports isolated per-session cloud sandboxing (`NIDS_PUBLIC_DEMO=1`) without multi-user auth/RBAC; uncalibrated `v1_window` flags `650 pkt/s` synthetic bursty benign downloads (`10/10` FP) due to wire-length vs payload-length shift; `SLOW_SCAN` misses the initial `2/10` warm-up windows; `data/alerts.db` stores `anomaly_score` rather than a dedicated `confidence` column.

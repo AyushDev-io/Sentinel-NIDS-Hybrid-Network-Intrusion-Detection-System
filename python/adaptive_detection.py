@@ -1,4 +1,4 @@
-"""Milestone 4: Adaptive detection with confidence scoring, temporal correlation, and source profiling."""
+"""Adaptive detection with confidence scoring, temporal correlation, and source profiling."""
 
 from __future__ import annotations
 

@@ -34,7 +34,7 @@ except ModuleNotFoundError:
 
 
 def run_controlled_attack_validation(root_dir: Path) -> dict[str, Any]:
-    """Milestone 3: Controlled isolated multi-attack PCAP streaming validation."""
+    """Controlled isolated multi-attack PCAP streaming validation."""
     models_dir = root_dir / "models"
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
@@ -146,7 +146,7 @@ def run_controlled_attack_validation(root_dir: Path) -> dict[str, Any]:
 
 
 def run_benign_fp_evaluation(root_dir: Path) -> dict[str, Any]:
-    """Milestone 4: Controlled benign traffic stress profiles + real benign dataset summary."""
+    """Controlled benign traffic stress profiles + real benign dataset summary."""
     models_dir = root_dir / "models"
     with tempfile.TemporaryDirectory() as tmp:
         tmp_dir = Path(tmp)
@@ -289,7 +289,7 @@ def run_benign_fp_evaluation(root_dir: Path) -> dict[str, Any]:
 
 
 def run_stability_and_performance_audit(root_dir: Path) -> dict[str, Any]:
-    """Milestone 5: Long-running streaming stability, SQLite reliability, and dashboard latency audit."""
+    """Long-running streaming stability, SQLite reliability, and dashboard latency audit."""
     import threading
     import urllib.request
 

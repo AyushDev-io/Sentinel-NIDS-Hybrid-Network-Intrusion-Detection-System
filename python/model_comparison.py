@@ -1,4 +1,4 @@
-"""Milestone 3: Reproducible model comparison under strict Day 1 -> Day 2 separation."""
+"""Reproducible model comparison under strict Day 1 -> Day 2 separation."""
 
 from __future__ import annotations
 

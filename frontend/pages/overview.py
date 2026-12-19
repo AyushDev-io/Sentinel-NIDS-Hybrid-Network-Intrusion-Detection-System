@@ -448,6 +448,7 @@ def render_overview_page(overview: dict[str, Any]) -> None:
                 with btn_col:
                     if st.button("Inspect Alert", key="overview_inspect_alert_btn", width="stretch"):
                         st.session_state["selected_alert_id"] = int(chosen_id)
+                        st.session_state["alerts_detail_selector"] = int(chosen_id)
                         st.session_state["active_page"] = "alerts"
                         st.rerun(scope="app")
             else:

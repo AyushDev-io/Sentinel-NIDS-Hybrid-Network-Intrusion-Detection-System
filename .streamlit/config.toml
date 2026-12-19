@@ -7,11 +7,9 @@ textColor = "#F1F5F9"
 font = "sans serif"
 
 [server]
-address = "127.0.0.1"
 headless = true
-port = 8501
-enableCORS = false
 enableXsrfProtection = true
+maxUploadSize = 10
 
 [client]
 showSidebarNavigation = false

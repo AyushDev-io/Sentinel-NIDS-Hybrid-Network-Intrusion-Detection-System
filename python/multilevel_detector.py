@@ -1,4 +1,4 @@
-"""Milestone 3: Three-Layer Detection Architecture (Flow, Window, Temporal/Source Correlation)."""
+"""Three-Layer Detection Architecture (Flow, Window, Temporal/Source Correlation)."""
 
 from __future__ import annotations
 

@@ -18,8 +18,11 @@ from python.ui_service import (
     CaptureSessionManager,
     NidsPaths,
     check_models_status,
+    compute_time_bounds,
     evaluate_detection_engine_status,
     generate_controlled_demo_pcap,
+    get_alert_severity_counts,
+    get_alerts_watermark,
     get_default_paths,
     get_system_inventory,
     load_analytics_data,
@@ -27,6 +30,7 @@ from python.ui_service import (
     load_recent_log_events,
     parse_detection_layers,
     query_alerts_dataframe,
+    query_alerts_incremental,
     read_live_status_safe,
 )
 
@@ -385,3 +389,434 @@ def test_live_capture_honest_capability_guard_and_frontend_renders_all_pages(tmp
     assert not at.exception
     assert at.session_state["active_page"] == "alerts"
     assert at.session_state["selected_alert_id"] == 1
+
+
+def test_incremental_alerts_query_filters_time_layer_and_corrupt_db(tmp_path: Path) -> None:
+    paths = _temp_paths(tmp_path, with_models=False, with_db=True)
+    save_alert(
+        {
+            "timestamp": "2026-12-19T01:00:00Z",
+            "window_start": "2026-12-19T01:00:00Z",
+            "window_end": "2026-12-19T01:00:01Z",
+            "prediction": "ANOMALOUS",
+            "anomaly_score": -0.21,
+            "packet_count": 1800,
+            "total_bytes": 900000,
+            "packets_per_second": 1800.0,
+            "bytes_per_second": 900000.0,
+            "tcp_packet_count": 0,
+            "udp_packet_count": 1800,
+            "source": "demo_pcap",
+            "severity": "CRITICAL",
+            "detection_type": "DOS_FLOOD",
+            "src_ip": "192.168.1.50",
+            "dst_ip": "10.0.0.99",
+            "protocol": "UDP",
+            "reason": "[L1_FLOW+L2_WINDOW] High-rate UDP flood",
+        },
+        db_path=paths.db_path,
+    )
+    save_alert(
+        {
+            "timestamp": "2026-12-19T02:15:00Z",
+            "window_start": "2026-12-19T02:15:00Z",
+            "window_end": "2026-12-19T02:15:01Z",
+            "prediction": "ANOMALOUS",
+            "anomaly_score": 0.12,
+            "packet_count": 12,
+            "total_bytes": 768,
+            "packets_per_second": 12.0,
+            "bytes_per_second": 768.0,
+            "tcp_packet_count": 12,
+            "udp_packet_count": 0,
+            "source": "demo_pcap",
+            "severity": "LOW",
+            "detection_type": "PORT_SCAN",
+            "src_ip": "172.16.0.42",
+            "dst_ip": "10.0.0.60",
+            "protocol": "TCP",
+            "reason": "[L3_CORRELATION] Slow port scan",
+        },
+        db_path=paths.db_path,
+    )
+
+    sev_counts = get_alert_severity_counts(paths.db_path)
+    assert sev_counts["status"] == "ok"
+    assert sev_counts["total"] == 2
+    assert sev_counts["by_severity"]["CRITICAL"] == 1
+    assert sev_counts["by_severity"]["LOW"] == 1
+
+    # Filter by src_ip, dst_ip, layer, and time range
+    l1_df, _ = query_alerts_dataframe(paths.db_path, layer="L1 Flow")
+    assert len(l1_df) == 1 and l1_df.iloc[0]["src_ip"] == "192.168.1.50"
+
+    l3_df, _ = query_alerts_dataframe(paths.db_path, layer="L3 Temporal", dst_ip="10.0.0.60")
+    assert len(l3_df) == 1 and l3_df.iloc[0]["src_ip"] == "172.16.0.42"
+
+    t_from, t_to = compute_time_bounds("Last 1 hour", reference_utc="2026-12-19T02:30:00Z")
+    recent_df, _ = query_alerts_dataframe(paths.db_path, time_from=t_from, time_to=t_to)
+    assert len(recent_df) == 1 and recent_df.iloc[0]["detection_type"] == "PORT_SCAN"
+
+    # Incremental sync lifecycle: full -> cached -> incremental -> deduplicated
+    df1, meta1, info1 = query_alerts_incremental(paths.db_path, limit=50)
+    assert info1["mode"] == "full" and len(df1) == 2
+
+    df2, meta2, info2 = query_alerts_incremental(
+        paths.db_path,
+        cached_df=df1,
+        last_seen_id=int(info1["watermark"]["max_id"]),
+        cached_total_rows=int(info1["watermark"]["total_count"]),
+        cached_total_matching=int(meta1["total_matching"]),
+        cached_filter_sig=info1["filter_sig"],
+        limit=50,
+    )
+    assert info2["mode"] == "cached" and len(df2) == 2
+
+    save_alert(
+        {
+            "timestamp": "2026-12-19T02:20:00Z",
+            "window_start": "2026-12-19T02:20:00Z",
+            "window_end": "2026-12-19T02:20:01Z",
+            "prediction": "ANOMALOUS",
+            "anomaly_score": -0.14,
+            "packet_count": 300,
+            "total_bytes": 18000,
+            "packets_per_second": 300.0,
+            "bytes_per_second": 18000.0,
+            "tcp_packet_count": 300,
+            "udp_packet_count": 0,
+            "source": "demo_pcap",
+            "severity": "HIGH",
+            "detection_type": "BRUTE_FORCE",
+            "src_ip": "192.168.1.77",
+            "dst_ip": "10.0.0.15",
+            "protocol": "TCP",
+            "reason": "[L2_WINDOW] SSH brute force",
+        },
+        db_path=paths.db_path,
+    )
+
+    df3, meta3, info3 = query_alerts_incremental(
+        paths.db_path,
+        cached_df=df2,
+        last_seen_id=int(info2["watermark"]["max_id"]),
+        cached_total_rows=int(info2["watermark"]["total_count"]),
+        cached_total_matching=int(meta2["total_matching"]),
+        cached_filter_sig=info2["filter_sig"],
+        limit=50,
+    )
+    assert info3["mode"] == "incremental"
+    assert info3["new_ids"] == [3]
+    assert list(df3["id"]) == [3, 2, 1]
+    assert meta3["total_matching"] == 3
+
+    # Corrupt SQLite DB handled gracefully without raising
+    paths.db_path.write_text("NOT A SQLITE DATABASE", encoding="utf-8")
+    wm_err = get_alerts_watermark(paths.db_path)
+    assert wm_err["status"] == "db_error"
+    cnt_err = get_alert_severity_counts(paths.db_path)
+    assert cnt_err["status"] == "db_error"
+    err_df, err_meta, err_info = query_alerts_incremental(paths.db_path, limit=50)
+    assert err_df.empty and err_meta["status"] == "db_error" and err_info["mode"] == "error"
+
+
+def test_live_security_alerts_page_end_to_end_and_error_states(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    paths = _temp_paths(tmp_path, with_models=True, with_db=False)
+    monkeypatch.setattr("python.ui_service.get_default_paths", lambda root_dir=None: paths)
+
+    app_path = str(ROOT_DIR / "frontend" / "app.py")
+    # 1. Empty / missing DB state
+    at_empty = AppTest.from_file(app_path, default_timeout=25)
+    at_empty.run()
+    at_empty.button(key="nav_alerts").click().run()
+    assert not at_empty.exception
+    empty_md = "\n".join(m.value for m in at_empty.markdown)
+    assert "Alerts Database Not Initialized" in empty_md
+
+    # 2. Populate DB with all 4 severities and verify header counts, filters, clear, and investigation panel
+    init_alerts_db(paths.db_path)
+    sample_rows = [
+        ("2026-12-19T02:00:00Z", "CRITICAL", "DOS_FLOOD", "192.168.1.50", "10.0.0.99", "UDP", -0.22, "[L1_FLOW+L2_WINDOW] High-rate UDP flood"),
+        ("2026-12-19T02:01:00Z", "HIGH", "BRUTE_FORCE", "192.168.1.77", "10.0.0.15", "TCP", -0.09, "[L2_WINDOW] Auth port 22 burst"),
+        ("2026-12-19T02:02:00Z", "MEDIUM", "PORT_SCAN", "192.168.1.90", "10.0.0.50", "TCP", 0.04, "[L3_CORRELATION] Multi-port probe"),
+        ("2026-12-19T02:03:00Z", "LOW", "ANOMALOUS_BEHAVIOR", "10.1.1.8", "10.0.0.12", "TCP", -0.01, "ML IsolationForest anomaly"),
+    ]
+    for idx, (ts, sev, dtype, src, dst, proto, score, reason) in enumerate(sample_rows, start=1):
+        save_alert(
+            {
+                "timestamp": ts,
+                "window_start": ts,
+                "window_end": f"2026-12-19T02:0{idx - 1}:01Z",
+                "prediction": "ANOMALOUS",
+                "anomaly_score": score,
+                "packet_count": 100 * idx,
+                "total_bytes": 5000 * idx,
+                "packets_per_second": 100.0 * idx,
+                "bytes_per_second": 5000.0 * idx,
+                "tcp_packet_count": 100 * idx if proto == "TCP" else 0,
+                "udp_packet_count": 100 * idx if proto == "UDP" else 0,
+                "source": "demo_pcap",
+                "severity": sev,
+                "detection_type": dtype,
+                "src_ip": src,
+                "dst_ip": dst,
+                "protocol": proto,
+                "reason": reason,
+            },
+            db_path=paths.db_path,
+        )
+
+    at = AppTest.from_file(app_path, default_timeout=25)
+    at.run()
+    at.button(key="nav_alerts").click().run()
+    assert not at.exception
+
+    alerts_md = "\n".join(m.value for m in at.markdown)
+    assert "Stored Database Fields (data/alerts.db)" in alerts_md
+    assert "Derived Presentation Fields" in alerts_md
+    assert "10.1.1.8" in alerts_md
+
+    # Test Source IP + Layer filter + Clear Filters
+    at.text_input(key="alerts_filter_src_ip").set_value("192.168.1.50").run()
+    assert not at.exception
+    filtered_md = "\n".join(m.value for m in at.markdown)
+    assert "192.168.1.50" in filtered_md
+    assert "DOS_FLOOD" in filtered_md
+
+    at.button(key="alerts_clear_filters_btn").click().run()
+    assert not at.exception
+    assert at.text_input(key="alerts_filter_src_ip").value == ""
+
+    # 3. Live incremental arrival: insert alert #5 externally and refresh cleanly
+    save_alert(
+        {
+            "timestamp": "2026-12-19T02:05:00Z",
+            "window_start": "2026-12-19T02:05:00Z",
+            "window_end": "2026-12-19T02:05:01Z",
+            "prediction": "ANOMALOUS",
+            "anomaly_score": -0.25,
+            "packet_count": 2200,
+            "total_bytes": 1100000,
+            "packets_per_second": 2200.0,
+            "bytes_per_second": 1100000.0,
+            "tcp_packet_count": 2200,
+            "udp_packet_count": 0,
+            "source": "live_test",
+            "severity": "CRITICAL",
+            "detection_type": "DOS_FLOOD",
+            "src_ip": "203.0.113.77",
+            "dst_ip": "10.0.0.200",
+            "protocol": "TCP",
+            "reason": "[L1_FLOW] Live SYN flood arrived",
+        },
+        db_path=paths.db_path,
+    )
+    at.run()
+    assert not at.exception
+    live_md = "\n".join(m.value for m in at.markdown)
+    assert "203.0.113.77" in live_md
+    assert "NEW" in live_md
+    assert "+1 new in session" in live_md
+
+    at.button(key="alerts_mark_seen_btn").click().run()
+    assert not at.exception
+    assert len(at.session_state["alerts_new_ids"]) == 0
+
+    # 4. Corrupt SQLite DB error state renders gracefully without uncaught exception
+    paths.db_path.write_text("CORRUPT DB", encoding="utf-8")
+    at.button(key="alerts_manual_refresh_btn").click().run()
+    assert not at.exception
+    assert len(at.error) >= 1
+
+
+def test_cloud_isolation_seeding_and_upload_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify public-cloud detection, seed initialization, session sandboxing, and PCAP upload validation."""
+    from pathlib import Path as _Path
+    from python import ui_service as _ui
+
+    root = _Path(__file__).resolve().parents[1]
+    monkeypatch.setenv("NIDS_PUBLIC_DEMO", "1")
+    assert _ui.is_public_cloud_env() is True
+
+    monkeypatch.setenv("NIDS_PUBLIC_DEMO", "0")
+    monkeypatch.setenv("STREAMLIT_SHARING_MODE", "1")
+    assert _ui.is_public_cloud_env() is False
+
+    base_paths = _ui.get_default_paths(root)
+    seed_dir = tmp_path / "seed"
+    seed_paths = _ui.build_isolated_paths(base_paths, seed_dir)
+    demo_pcap = root / "data" / "input" / "sample.pcap"
+    seed_res = _ui.ensure_demo_workspace_seeded(seed_paths, root_dir=root, demo_pcap=demo_pcap)
+    assert seed_res["seeded"] is True
+    assert seed_paths.db_path.exists()
+    assert seed_paths.status_path.exists()
+
+    sess_root = tmp_path / "sessions"
+    sess_a = _ui.build_isolated_paths(base_paths, sess_root / "a", seed_paths=seed_paths)
+    sess_b = _ui.build_isolated_paths(base_paths, sess_root / "b", seed_paths=seed_paths)
+    assert sess_a.db_path != sess_b.db_path
+    assert sess_a.db_path.exists()
+    assert sess_b.status_path.exists()
+
+    mgr = _ui.CaptureSessionManager(sess_a)
+    with pytest.raises(ValueError, match="too small"):
+        mgr.save_uploaded_pcap(b"short")
+    with pytest.raises(ValueError, match="PCAPNG"):
+        mgr.save_uploaded_pcap(b"\x0a\x0d\x0d\x0a" + b"\x00" * 32)
+    with pytest.raises(ValueError, match="exceeds"):
+        mgr.save_uploaded_pcap(b"\xd4\xc3\xb2\xa1" + b"\x00" * 100, max_bytes=64)
+
+    saved = mgr.save_uploaded_pcap(demo_pcap.read_bytes(), filename="sample test.pcap")
+    assert saved.exists()
+    assert saved.parent.name == "uploads"
+
+    removed = _ui.cleanup_stale_session_workspaces(sess_root, max_age_seconds=3600, keep_latest=1)
+    assert removed == 1
+
+
+def test_posix_resource_usage_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify POSIX RSS calculation helper works cleanly without Windows ctypes."""
+    import builtins
+    import io
+    from python import reliability as _rel
+
+    real_open = builtins.open
+
+    def _fake_open(file, *args, **kwargs):
+        if str(file) == "/proc/self/status":
+            return io.StringIO("Name:\tpython\nVmRSS:\t  131072 kB\n")
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", _fake_open)
+    assert _rel._read_posix_rss_mib() == 128.0
+
+
+def test_public_cloud_apptest_boot_renders_isolated_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify AppTest boots cleanly in NIDS_PUBLIC_DEMO=1 with an isolated seeded sandbox."""
+    import tempfile
+    from pathlib import Path as _Path
+    from streamlit.testing.v1 import AppTest
+
+    root = _Path(__file__).resolve().parents[1]
+    monkeypatch.setenv("NIDS_PUBLIC_DEMO", "1")
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+
+    at = AppTest.from_file(str(root / "frontend" / "app.py"), default_timeout=25)
+    at.run()
+    assert not at.exception
+    assert at.session_state["nids_public_cloud_mode"] is True
+    assert at.session_state["nids_cloud_session_id"]
+
+    # Public cloud Live Network hides Live NIC Capture and locks to PCAP Replay Stream (Demo)
+    at.button(key="nav_live").click().run()
+    assert not at.exception
+    mode_box = at.selectbox(key="live_mode_select")
+    assert list(mode_box.options) == ["PCAP Replay Stream (Demo)"]
+    assert mode_box.disabled is True
+    assert mode_box.value == "PCAP Replay Stream (Demo)"
+
+    # Even if host reports Npcap capability, public cloud mode keeps Live NIC Capture disabled
+    monkeypatch.setattr(
+        "python.ui_service.probe_capture_capabilities",
+        lambda: {"npcap_installed": True, "raw_socket_available": True, "recommended_mode": "npcap_live"},
+    )
+    at.run()
+    assert not at.exception
+    assert list(at.selectbox(key="live_mode_select").options) == ["PCAP Replay Stream (Demo)"]
+
+    # Local capable host (NIDS_PUBLIC_DEMO=0 + Npcap/raw socket available) exposes Live NIC Capture
+    monkeypatch.setenv("NIDS_PUBLIC_DEMO", "0")
+    at_local = AppTest.from_file(str(root / "frontend" / "app.py"), default_timeout=25)
+    at_local.run()
+    at_local.button(key="nav_live").click().run()
+    assert not at_local.exception
+    local_box = at_local.selectbox(key="live_mode_select")
+    assert list(local_box.options) == ["PCAP Replay Stream (Demo)", "Live NIC Capture"]
+    assert local_box.disabled is False
+
+
+def test_cloud_isolation_seeding_and_upload_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify public-cloud detection, seed initialization, session sandboxing, and PCAP upload validation."""
+    from pathlib import Path as _Path
+    from python import ui_service as _ui
+
+    root = _Path(__file__).resolve().parents[1]
+    monkeypatch.setenv("NIDS_PUBLIC_DEMO", "1")
+    assert _ui.is_public_cloud_env() is True
+
+    monkeypatch.setenv("NIDS_PUBLIC_DEMO", "0")
+    monkeypatch.setenv("STREAMLIT_SHARING_MODE", "1")
+    assert _ui.is_public_cloud_env() is False
+
+    base_paths = _ui.get_default_paths(root)
+    seed_dir = tmp_path / "seed"
+    seed_paths = _ui.build_isolated_paths(base_paths, seed_dir)
+    demo_pcap = root / "data" / "input" / "sample.pcap"
+    seed_res = _ui.ensure_demo_workspace_seeded(seed_paths, root_dir=root, demo_pcap=demo_pcap)
+    assert seed_res["seeded"] is True
+    assert seed_paths.db_path.exists()
+    assert seed_paths.status_path.exists()
+
+    sess_root = tmp_path / "sessions"
+    sess_a = _ui.build_isolated_paths(base_paths, sess_root / "a", seed_paths=seed_paths)
+    sess_b = _ui.build_isolated_paths(base_paths, sess_root / "b", seed_paths=seed_paths)
+    assert sess_a.db_path != sess_b.db_path
+    assert sess_a.db_path.exists()
+    assert sess_b.status_path.exists()
+
+    mgr = _ui.CaptureSessionManager(sess_a)
+    with pytest.raises(ValueError, match="too small"):
+        mgr.save_uploaded_pcap(b"short")
+    with pytest.raises(ValueError, match="PCAPNG"):
+        mgr.save_uploaded_pcap(b"\x0a\x0d\x0d\x0a" + b"\x00" * 32)
+    with pytest.raises(ValueError, match="exceeds"):
+        mgr.save_uploaded_pcap(b"\xd4\xc3\xb2\xa1" + b"\x00" * 100, max_bytes=64)
+
+    saved = mgr.save_uploaded_pcap(demo_pcap.read_bytes(), filename="sample test.pcap")
+    assert saved.exists()
+    assert saved.parent.name == "uploads"
+
+    removed = _ui.cleanup_stale_session_workspaces(sess_root, max_age_seconds=3600, keep_latest=1)
+    assert removed == 1
+
+
+def test_posix_resource_usage_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify POSIX RSS calculation helper works cleanly without Windows ctypes."""
+    import builtins
+    import io
+    from python import reliability as _rel
+
+    real_open = builtins.open
+
+    def _fake_open(file, *args, **kwargs):
+        if str(file) == "/proc/self/status":
+            return io.StringIO("Name:\tpython\nVmRSS:\t  131072 kB\n")
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", _fake_open)
+    assert _rel._read_posix_rss_mib() == 128.0
+
+
+def test_public_cloud_apptest_boot_renders_isolated_session(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Verify AppTest boots cleanly in NIDS_PUBLIC_DEMO=1 with an isolated seeded sandbox."""
+    import tempfile
+    from pathlib import Path as _Path
+    from streamlit.testing.v1 import AppTest
+
+    root = _Path(__file__).resolve().parents[1]
+    monkeypatch.setenv("NIDS_PUBLIC_DEMO", "1")
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+
+    at = AppTest.from_file(str(root / "frontend" / "app.py"), default_timeout=25)
+    at.run()
+    assert not at.exception
+    assert at.session_state["nids_public_cloud_mode"] is True
+    assert at.session_state["nids_cloud_session_id"]

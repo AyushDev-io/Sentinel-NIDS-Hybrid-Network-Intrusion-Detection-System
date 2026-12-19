@@ -4,7 +4,7 @@
 - **Dataset:** CIC-DDoS2019 (Canadian Institute for Cybersecurity, University of New Brunswick)
 - **Paper Citation:** Iman Sharafaldin, Arash Habibi Lashkari, Saqib Hakak, and Ali A. Ghorbani, *"Developing Realistic Distributed Denial of Service (DDoS) Attack Dataset and Taxonomy"*, IEEE International Carnahan Conference on Security Technology (ICCST), 2019.
 - **Official Portal:** https://www.unb.ca/cic/datasets/ddos-2019.html (and CIC-IDS2017 inspected at https://www.unb.ca/cic/datasets/ids-2017.html)
-- **Access Note:** The official `cicresearch.ca` portal places a web registration form (`insert.php`) before file browsing. Per user authorization on `2026-12-12` to use an openly accessible public dataset mirror, the two smallest cross-day CSV files were acquired from the public Hugging Face mirror `baalajimaestro/CICDDoS2019` and cryptographically verified against the repository's SHA-256 checksums.
+- **Access Note:** Because the official `cicresearch.ca` portal places an interactive web registration form (`insert.php`) before file browsing, automated dataset retrieval downloads the two cross-day CSV files from the openly accessible Hugging Face mirror `baalajimaestro/CICDDoS2019` and cryptographically verifies them against SHA-256 checksums.
 
 ## Acquired Files (`data/raw/`, unmodified originals)
 1. **`01-12_UDPLag.csv`** (Capture Day 1: `2018-12-01`)

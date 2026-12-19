@@ -1,4 +1,4 @@
-"""Milestone 2: Bounded incremental sliding-window streaming detection pipeline."""
+"""Bounded incremental sliding-window streaming detection pipeline."""
 
 from __future__ import annotations
 

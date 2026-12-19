@@ -14,3 +14,5 @@ reports/live_status.json
 reports/monitoring_stats.json
 models/*.joblib
 models/**/*.joblib
+!models/isolation_forest.joblib
+!models/feature_preprocessor.joblib

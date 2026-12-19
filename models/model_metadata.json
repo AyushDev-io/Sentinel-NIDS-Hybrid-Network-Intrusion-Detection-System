@@ -1,6 +1,6 @@
 {
   "trained_at_utc": "2026-12-12T11:06:08.768017+00:00",
-  "train_source": "C:\\Users\\AYUSH\\Desktop\\New folder (4)\\data\\processed\\train_features.csv",
+  "train_source": "data/processed/train_features.csv",
   "train_benign_windows": 153,
   "window_seconds": 1.0,
   "feature_columns": [

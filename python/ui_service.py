@@ -10,7 +10,7 @@ import time
 from collections import deque
 from contextlib import closing
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -481,19 +481,158 @@ def _inspect_alerts_table(db_path: Path) -> tuple[bool, bool, str | None]:
         return True, False, f"Failed to inspect SQLite database '{db_path}': {exc}"
 
 
+def _unavailable_db_status(db_exists: bool, issue: str | None) -> str:
+    if not db_exists:
+        return "missing_database"
+    if issue and "Failed to inspect SQLite database" in issue:
+        return "db_error"
+    return "missing_table"
+
+
+def _layer_sql_clause(layer: str) -> tuple[str, list[Any]] | None:
+    """Build a parameterized SQL clause matching parse_detection_layers() semantics."""
+    norm = layer.strip()
+    if not norm or norm == "ALL":
+        return None
+    mapping = {
+        "L1 Flow": ("reason LIKE ?", ["%L1_FLOW%"]),
+        "L2 Window ML": (
+            "(reason LIKE ? OR LOWER(reason) LIKE ? OR LOWER(reason) LIKE ?)",
+            ["%L2_WINDOW%", "%isolationforest%", "%temporally correlated%"],
+        ),
+        "L3 Temporal": ("reason LIKE ?", ["%L3_CORRELATION%"]),
+        "L2 Behavioral Rules": (
+            "(reason NOT LIKE ? AND reason NOT LIKE ? AND reason NOT LIKE ? AND "
+            "(LOWER(reason) LIKE ? OR LOWER(reason) LIKE ? OR LOWER(reason) LIKE ? OR LOWER(reason) LIKE ?))",
+            ["%L1_FLOW%", "%L2_WINDOW%", "%L3_CORRELATION%", "%flood pattern%", "%port scan%", "%brute-force%", "%burst%"],
+        ),
+        "Batch Temporal": (
+            "(reason NOT LIKE ? AND reason NOT LIKE ? AND reason NOT LIKE ? AND LOWER(reason) LIKE ?)",
+            ["%L1_FLOW%", "%L2_WINDOW%", "%L3_CORRELATION%", "%temporally correlated%"],
+        ),
+    }
+    if norm in mapping:
+        return mapping[norm]
+    return ("LOWER(reason) LIKE ?", [f"%{norm.lower()}%"])
+
+
+def compute_time_bounds(preset: str, *, reference_utc: str | None = None) -> tuple[str | None, str | None]:
+    """Convert preset time-range selection into UTC ISO-8601 (time_from, time_to) bounds."""
+    norm = str(preset or "All Time").strip()
+    deltas = {
+        "Last 15 min": timedelta(minutes=15),
+        "Last 1 hour": timedelta(hours=1),
+        "Last 6 hours": timedelta(hours=6),
+        "Last 24 hours": timedelta(hours=24),
+        "Last 7 days": timedelta(days=7),
+    }
+    delta = deltas.get(norm)
+    if delta is None:
+        return None, None
+    ref_epoch = _parse_utc_epoch(reference_utc)
+    anchor = datetime.fromtimestamp(ref_epoch, tz=timezone.utc) if ref_epoch is not None else datetime.now(timezone.utc)
+    start_dt = anchor - delta
+    return start_dt.strftime("%Y-%m-%dT%H:%M:%SZ"), None
+
+
+def get_alerts_watermark(db_path: Path) -> dict[str, Any]:
+    """Fetch O(1)/indexed max alert ID, row count, and latest timestamp without scanning full rows."""
+    db_exists, table_exists, issue = _inspect_alerts_table(Path(db_path))
+    if not db_exists or not table_exists:
+        return {
+            "db_exists": db_exists,
+            "table_exists": table_exists,
+            "status": _unavailable_db_status(db_exists, issue),
+            "message": issue,
+            "max_id": 0,
+            "total_count": 0,
+            "latest_timestamp": None,
+        }
+    try:
+        with closing(_connect_ro(db_path)) as conn:
+            row = conn.execute(
+                "SELECT COALESCE(MAX(id), 0), COUNT(*), MAX(timestamp) FROM alerts;"
+            ).fetchone()
+        return {
+            "db_exists": True,
+            "table_exists": True,
+            "status": "ok",
+            "message": None,
+            "max_id": int(row[0] or 0),
+            "total_count": int(row[1] or 0),
+            "latest_timestamp": str(row[2]) if row[2] is not None else None,
+        }
+    except sqlite3.Error as exc:
+        return {
+            "db_exists": True,
+            "table_exists": False,
+            "status": "db_error",
+            "message": f"SQLite watermark error: {exc}",
+            "max_id": 0,
+            "total_count": 0,
+            "latest_timestamp": None,
+        }
+
+
+def get_alert_severity_counts(db_path: Path) -> dict[str, Any]:
+    """Compute exact persisted severity counts from SQLite using idx_alerts_severity."""
+    counts = {s: 0 for s in VALID_SEVERITIES}
+    db_exists, table_exists, issue = _inspect_alerts_table(Path(db_path))
+    if not db_exists or not table_exists:
+        return {
+            "status": _unavailable_db_status(db_exists, issue),
+            "message": issue,
+            "total": 0,
+            "by_severity": counts,
+        }
+    try:
+        with closing(_connect_ro(db_path)) as conn:
+            rows = conn.execute(
+                "SELECT UPPER(severity) AS sev, COUNT(*) AS cnt FROM alerts GROUP BY UPPER(severity);"
+            ).fetchall()
+        total = 0
+        for sev_val, cnt_val in rows:
+            sev_key = str(sev_val or "").upper()
+            cnt_int = int(cnt_val or 0)
+            total += cnt_int
+            if sev_key in counts:
+                counts[sev_key] = cnt_int
+        return {
+            "status": "ok",
+            "message": None,
+            "total": total,
+            "by_severity": counts,
+        }
+    except sqlite3.Error as exc:
+        return {
+            "status": "db_error",
+            "message": f"SQLite aggregation error: {exc}",
+            "total": 0,
+            "by_severity": counts,
+        }
+
+
 def query_alerts_dataframe(
     db_path: Path,
     *,
     severity: str | None = None,
     detection_type: str | None = None,
     protocol: str | None = None,
+    layer: str | None = None,
+    src_ip: str = "",
+    dst_ip: str = "",
+    time_from: str | None = None,
+    time_to: str | None = None,
     search_text: str = "",
+    after_id: int | None = None,
     limit: int = 500,
 ) -> tuple[pd.DataFrame, dict[str, Any]]:
     """
     Query alerts from the primary SQLite database safely.
 
-    Handles missing or empty databases gracefully without raising or creating duplicate DBs.
+    Supports severity, category, protocol, detection layer, source/destination IP,
+    UTC time-range, free-text search, and incremental after_id retrieval.
+    Handles missing or corrupt databases gracefully without creating duplicate DBs.
     """
     if limit <= 0:
         raise ValueError("limit must be a positive integer.")
@@ -503,13 +642,18 @@ def query_alerts_dataframe(
         return pd.DataFrame(columns=ALERTS_COLUMNS), {
             "db_exists": db_exists,
             "table_exists": table_exists,
-            "status": "missing_database" if not db_exists else "missing_table",
+            "status": _unavailable_db_status(db_exists, issue),
             "message": issue,
             "total_matching": 0,
+            "max_id": 0,
         }
 
     clauses: list[str] = []
     params: list[Any] = []
+
+    if after_id is not None and int(after_id) > 0:
+        clauses.append("id > ?")
+        params.append(int(after_id))
 
     if severity and severity != "ALL":
         sev = severity.strip().upper()
@@ -526,6 +670,33 @@ def query_alerts_dataframe(
         clauses.append("UPPER(protocol) = ?")
         params.append(protocol.strip().upper())
 
+    if layer and layer != "ALL":
+        layer_clause = _layer_sql_clause(layer)
+        if layer_clause is not None:
+            sql_frag, sql_params = layer_clause
+            clauses.append(sql_frag)
+            params.extend(sql_params)
+
+    clean_src = (src_ip or "").strip()
+    if clean_src:
+        clauses.append("src_ip LIKE ?")
+        params.append(f"%{clean_src}%")
+
+    clean_dst = (dst_ip or "").strip()
+    if clean_dst:
+        clauses.append("dst_ip LIKE ?")
+        params.append(f"%{clean_dst}%")
+
+    clean_t_from = (time_from or "").strip()
+    if clean_t_from:
+        clauses.append("timestamp >= ?")
+        params.append(clean_t_from)
+
+    clean_t_to = (time_to or "").strip()
+    if clean_t_to:
+        clauses.append("timestamp <= ?")
+        params.append(clean_t_to)
+
     clean_search = (search_text or "").strip()
     if clean_search:
         like_term = f"%{clean_search}%"
@@ -537,12 +708,14 @@ def query_alerts_dataframe(
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     cols_sql = ", ".join(ALERTS_COLUMNS)
     query_sql = f"SELECT {cols_sql} FROM alerts {where_sql} ORDER BY id DESC LIMIT ?;"
-    count_sql = f"SELECT COUNT(*) FROM alerts {where_sql};"
+    count_sql = f"SELECT COUNT(*), COALESCE(MAX(id), 0) FROM alerts {where_sql};"
 
     try:
         with closing(_connect_ro(db_path)) as conn:
             conn.row_factory = sqlite3.Row
-            total_matching = int(conn.execute(count_sql, tuple(params)).fetchone()[0])
+            agg_row = conn.execute(count_sql, tuple(params)).fetchone()
+            total_matching = int(agg_row[0] or 0)
+            max_id = int(agg_row[1] or 0)
             rows = conn.execute(query_sql, tuple([*params, int(limit)])).fetchall()
         df = pd.DataFrame([dict(r) for r in rows], columns=ALERTS_COLUMNS)
         return df, {
@@ -551,6 +724,7 @@ def query_alerts_dataframe(
             "status": "ok",
             "message": None,
             "total_matching": total_matching,
+            "max_id": max_id,
         }
     except sqlite3.Error as exc:
         return pd.DataFrame(columns=ALERTS_COLUMNS), {
@@ -559,7 +733,153 @@ def query_alerts_dataframe(
             "status": "db_error",
             "message": f"SQLite query error: {exc}",
             "total_matching": 0,
+            "max_id": 0,
         }
+
+
+def query_alerts_incremental(
+    db_path: Path,
+    *,
+    cached_df: pd.DataFrame | None = None,
+    last_seen_id: int = 0,
+    cached_total_rows: int = 0,
+    cached_total_matching: int = 0,
+    cached_filter_sig: tuple[Any, ...] | None = None,
+    watermark: dict[str, Any] | None = None,
+    severity: str | None = None,
+    detection_type: str | None = None,
+    protocol: str | None = None,
+    layer: str | None = None,
+    src_ip: str = "",
+    dst_ip: str = "",
+    time_from: str | None = None,
+    time_to: str | None = None,
+    search_text: str = "",
+    limit: int = 250,
+) -> tuple[pd.DataFrame, dict[str, Any], dict[str, Any]]:
+    """
+    Incrementally fetch only newly appended alerts (`id > last_seen_id`) when filters
+    and historical rows are unchanged, falling back to a full filtered query otherwise.
+    """
+    filter_sig = (
+        severity or "ALL",
+        detection_type or "ALL",
+        protocol or "ALL",
+        layer or "ALL",
+        (src_ip or "").strip(),
+        (dst_ip or "").strip(),
+        (time_from or "").strip(),
+        (time_to or "").strip(),
+        (search_text or "").strip(),
+        int(limit),
+    )
+
+    watermark = watermark if watermark is not None else get_alerts_watermark(db_path)
+    if watermark["status"] != "ok":
+        return (
+            pd.DataFrame(columns=ALERTS_COLUMNS),
+            {
+                "db_exists": watermark["db_exists"],
+                "table_exists": watermark["table_exists"],
+                "status": watermark["status"],
+                "message": watermark["message"],
+                "total_matching": 0,
+                "max_id": 0,
+            },
+            {"mode": "error", "new_ids": [], "watermark": watermark, "filter_sig": filter_sig},
+        )
+
+    cur_max_id = int(watermark["max_id"])
+    cur_total_rows = int(watermark["total_count"])
+
+    can_incremental = (
+        cached_df is not None
+        and cached_filter_sig == filter_sig
+        and last_seen_id > 0
+        and cur_total_rows >= cached_total_rows
+        and cur_max_id >= last_seen_id
+    )
+
+    if can_incremental and cur_max_id == last_seen_id and cur_total_rows == cached_total_rows:
+        return (
+            cached_df,
+            {
+                "db_exists": True,
+                "table_exists": True,
+                "status": "ok",
+                "message": None,
+                "total_matching": cached_total_matching,
+                "max_id": cur_max_id,
+            },
+            {"mode": "cached", "new_ids": [], "watermark": watermark, "filter_sig": filter_sig},
+        )
+
+    if can_incremental and cur_max_id > last_seen_id:
+        delta_df, delta_meta = query_alerts_dataframe(
+            db_path,
+            severity=severity,
+            detection_type=detection_type,
+            protocol=protocol,
+            layer=layer,
+            src_ip=src_ip,
+            dst_ip=dst_ip,
+            time_from=time_from,
+            time_to=time_to,
+            search_text=search_text,
+            after_id=last_seen_id,
+            limit=limit,
+        )
+        if delta_meta.get("status") != "ok":
+            return delta_df, delta_meta, {"mode": "error", "new_ids": [], "watermark": watermark, "filter_sig": filter_sig}
+
+        if delta_df.empty:
+            return (
+                cached_df,
+                {
+                    "db_exists": True,
+                    "table_exists": True,
+                    "status": "ok",
+                    "message": None,
+                    "total_matching": cached_total_matching,
+                    "max_id": cur_max_id,
+                },
+                {"mode": "incremental_empty", "new_ids": [], "watermark": watermark, "filter_sig": filter_sig},
+            )
+
+        new_ids = [int(x) for x in delta_df["id"].tolist()]
+        merged = pd.concat([delta_df, cached_df], ignore_index=True)
+        merged = merged.drop_duplicates(subset=["id"], keep="first").sort_values("id", ascending=False).head(limit).reset_index(drop=True)
+        return (
+            merged,
+            {
+                "db_exists": True,
+                "table_exists": True,
+                "status": "ok",
+                "message": None,
+                "total_matching": int(cached_total_matching) + int(delta_meta.get("total_matching", len(delta_df))),
+                "max_id": cur_max_id,
+            },
+            {"mode": "incremental", "new_ids": new_ids, "watermark": watermark, "filter_sig": filter_sig},
+        )
+
+    full_df, full_meta = query_alerts_dataframe(
+        db_path,
+        severity=severity,
+        detection_type=detection_type,
+        protocol=protocol,
+        layer=layer,
+        src_ip=src_ip,
+        dst_ip=dst_ip,
+        time_from=time_from,
+        time_to=time_to,
+        search_text=search_text,
+        limit=limit,
+    )
+    return (
+        full_df,
+        full_meta,
+        {"mode": "full", "new_ids": [], "watermark": watermark, "filter_sig": filter_sig},
+    )
 
 
 def check_models_status(models_dir: Path) -> dict[str, Any]:
@@ -1068,7 +1388,7 @@ class CaptureSessionManager:
                 if not caps["npcap_installed"] and not caps["raw_socket_available"]:
                     raise RuntimeError(
                         "Live NIC capture is unavailable on this host: Npcap (wpcap.dll) is not installed "
-                        "and Windows raw sockets require Administrator privileges. Select 'Demonstration PCAP Replay' instead."
+                        "and Windows raw sockets require Administrator privileges. Select 'PCAP Replay Stream (Demo)' instead."
                     )
                 source = select_capture_source(interface=interface)
                 is_demo = False
@@ -1248,3 +1568,173 @@ class CaptureSessionManager:
         )
         rep = runner.run_source(src, source_label=f"offline_pcap:{target.name}", stop_on_eof=True)
         return {k: v for k, v in rep.items() if k != "window_results"}
+
+    def save_uploaded_pcap(
+        self,
+        raw_bytes: bytes,
+        *,
+        filename: str = "uploaded_capture.pcap",
+        max_bytes: int = 5 * 1024 * 1024,
+    ) -> Path:
+        """Validate classic libpcap magic bytes and persist a bounded upload in the active workspace."""
+        if not raw_bytes or len(raw_bytes) < 24:
+            raise ValueError("Uploaded file is too small to be a valid libpcap (.pcap) capture.")
+        if len(raw_bytes) > max_bytes:
+            limit_mib = max_bytes / (1024.0 * 1024.0)
+            raise ValueError(f"Uploaded PCAP exceeds the {limit_mib:.1f} MiB limit.")
+
+        magic = raw_bytes[:4]
+        if magic == b"\x0a\x0d\x0d\x0a":
+            raise ValueError(
+                "PCAPNG files are not supported by the pure-Python replay parser; export as classic libpcap (.pcap)."
+            )
+        if magic not in {
+            b"\xd4\xc3\xb2\xa1",
+            b"\xa1\xb2\xc3\xd4",
+            b"\x4d\x3c\xb2\xa1",
+            b"\xa1\xb2\x3c\x4d",
+        }:
+            raise ValueError("Invalid PCAP header: expected classic libpcap (.pcap) magic bytes.")
+
+        safe_stem = "".join(ch if ch.isalnum() or ch in {"-", "_"} else "_" for ch in Path(filename).stem)[:40] or "upload"
+        dest_dir = self.paths.status_path.parent / "uploads"
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        dest_path = dest_dir / f"{safe_stem}.pcap"
+        dest_path.write_bytes(raw_bytes)
+        return dest_path
+
+
+def is_public_cloud_env() -> bool:
+    """Detect whether the app runs in a public cloud / multi-tenant hosted demo environment."""
+    import os
+
+    override = os.environ.get("NIDS_PUBLIC_DEMO", "").strip().lower()
+    if override in {"0", "false", "no", "off"}:
+        return False
+    if override in {"1", "true", "yes", "on"}:
+        return True
+
+    for key in ("STREAMLIT_SHARING_MODE", "IS_STREAMLIT_CLOUD", "STREAMLIT_CLOUD"):
+        if os.environ.get(key):
+            return True
+
+    return os.name != "nt" and Path("/mount/src").exists()
+
+
+def build_isolated_paths(
+    base_paths: NidsPaths,
+    workspace_dir: Path,
+    *,
+    seed_paths: NidsPaths | None = None,
+) -> NidsPaths:
+    """
+    Construct an isolated per-session NidsPaths backed by workspace_dir while sharing
+    read-only model artifacts and repository sample inputs from base_paths.
+    """
+    import shutil
+    from dataclasses import replace
+
+    ws = Path(workspace_dir)
+    data_dir = ws / "data"
+    out_dir = data_dir / "output"
+    logs_dir = ws / "logs"
+    reports_dir = ws / "reports"
+    for folder in (data_dir, out_dir, logs_dir, reports_dir):
+        folder.mkdir(parents=True, exist_ok=True)
+
+    isolated = replace(
+        base_paths,
+        db_path=data_dir / "alerts.db",
+        log_path=logs_dir / "nids.log",
+        stats_path=reports_dir / "monitoring_stats.json",
+        status_path=reports_dir / "live_status.json",
+        sample_csv_path=out_dir / "packets.csv",
+    )
+
+    if seed_paths is not None:
+        pairs = (
+            (seed_paths.db_path, isolated.db_path),
+            (seed_paths.log_path, isolated.log_path),
+            (seed_paths.stats_path, isolated.stats_path),
+            (seed_paths.status_path, isolated.status_path),
+        )
+        for src, dst in pairs:
+            if src.exists() and not dst.exists():
+                shutil.copy2(src, dst)
+
+    return isolated
+
+
+def ensure_demo_workspace_seeded(
+    paths: NidsPaths,
+    *,
+    root_dir: Path | None = None,
+    demo_pcap: Path | None = None,
+    force: bool = False,
+) -> dict[str, Any]:
+    """
+    Populate a fresh workspace once using the real ML + L1/L2/L3 pipeline over the
+    tracked multi-attack demo PCAP (data/input/ui_demo_replay.pcap).
+    """
+    if not force and (paths.db_path.exists() or paths.status_path.exists()):
+        return {"seeded": False, "reason": "workspace_already_initialized"}
+
+    model_info = check_models_status(paths.models_dir)
+    if not model_info["models_available"]:
+        return {"seeded": False, "reason": "models_unavailable", "error": model_info.get("error")}
+
+    candidate_pcap = demo_pcap
+    if candidate_pcap is None and root_dir is not None:
+        candidate_pcap = Path(root_dir) / "data" / "input" / "ui_demo_replay.pcap"
+    if candidate_pcap is None:
+        candidate_pcap = paths.models_dir.parent / "data" / "input" / "ui_demo_replay.pcap"
+
+    if not candidate_pcap.exists():
+        candidate_pcap = paths.status_path.parent / "ui_demo_replay_seed.pcap"
+        generate_controlled_demo_pcap(candidate_pcap)
+
+    init_alerts_db(paths.db_path)
+    src = PcapReplayStreamSource(candidate_pcap, realtime_pacing=False)
+    runner = StreamingDetectionRunner(
+        models_dir=paths.models_dir,
+        db_path=paths.db_path,
+        log_path=paths.log_path,
+        stats_path=paths.stats_path,
+        status_path=paths.status_path,
+        dedup_cooldown_seconds=5,
+    )
+    report = runner.run_source(src, source_label=f"seed_demo:{candidate_pcap.name}", stop_on_eof=True)
+    return {
+        "seeded": True,
+        "pcap": str(candidate_pcap),
+        "packets": report.get("packets_processed", report.get("total_packets")),
+        "alerts": report.get("alerts_created", report.get("total_alerts")),
+    }
+
+
+def cleanup_stale_session_workspaces(
+    session_root: Path,
+    *,
+    max_age_seconds: int = 7200,
+    keep_latest: int = 20,
+) -> int:
+    """Remove expired temporary per-session cloud sandboxes so disk usage stays bounded."""
+    import shutil
+
+    root = Path(session_root)
+    if not root.exists():
+        return 0
+
+    now = time.time()
+    dirs = [p for p in root.iterdir() if p.is_dir()]
+    dirs.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    removed = 0
+    for idx, folder in enumerate(dirs):
+        age = now - folder.stat().st_mtime
+        if idx >= keep_latest or age > max_age_seconds:
+            try:
+                shutil.rmtree(folder, ignore_errors=True)
+                removed += 1
+            except OSError:
+                pass
+    return removed

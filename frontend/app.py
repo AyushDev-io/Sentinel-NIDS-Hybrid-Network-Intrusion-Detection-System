@@ -31,6 +31,7 @@ from python import ui_service  # noqa: E402
 from python.ui_service import (  # noqa: E402
     CaptureSessionManager,
     NidsPaths,
+    get_alerts_watermark,
     load_overview_telemetry,
     query_alerts_dataframe,
 )
@@ -41,7 +42,7 @@ PAGE_META: dict[str, tuple[str, str, str]] = {
 }
 PAGE_META["overview"] = ("Monitoring", "Overview", "Network Security Overview")
 PAGE_META["live"] = ("Monitoring", "Live Network", "Live Network Telemetry")
-PAGE_META["alerts"] = ("Operations", "Security Alerts", "Security Alerts Explorer")
+PAGE_META["alerts"] = ("Operations", "Security Alerts", "Security Alerts")
 PAGE_META["threat_analysis"] = ("Intelligence", "Threat Analysis", "Threat Analysis & Trends")
 PAGE_META["system_health"] = ("Platform", "System Health", "System Health & Diagnostics")
 PAGE_META["settings"] = ("Platform", "Settings", "Console & Pipeline Settings")
@@ -51,6 +52,18 @@ PAGE_META["about"] = ("Platform", "About", "About Sentinel NIDS")
 @st.cache_resource
 def _get_session_manager(root_str: str) -> CaptureSessionManager:
     return CaptureSessionManager(ui_service.get_default_paths(Path(root_str)))
+
+
+@st.cache_resource
+def _get_cloud_seed_dir(root_str: str) -> str:
+    """Create and seed a single baseline demo workspace once per cloud container boot."""
+    import tempfile
+
+    base_paths = ui_service.get_default_paths(Path(root_str))
+    seed_dir = Path(tempfile.gettempdir()) / "sentinel_nids_cloud_seed"
+    seed_paths = ui_service.build_isolated_paths(base_paths, seed_dir)
+    ui_service.ensure_demo_workspace_seeded(seed_paths, root_dir=Path(root_str))
+    return str(seed_dir)
 
 
 def _header_status_badge(overview: dict[str, Any], session_running: bool, is_demo: bool) -> tuple[str, str]:
@@ -73,9 +86,31 @@ def _header_status_badge(overview: dict[str, Any], session_running: bool, is_dem
     return ("PASSIVE IDLE", "idle")
 
 
-def _load_merged_overview(paths: NidsPaths, session_mgr: CaptureSessionManager) -> tuple[dict[str, Any], dict[str, Any]]:
-    alerts_data = query_alerts_dataframe(paths.db_path, limit=1000)
-    overview = load_overview_telemetry(paths, include_capabilities=True, alerts_data=alerts_data)
+def _load_merged_overview(
+    paths: NidsPaths,
+    session_mgr: CaptureSessionManager,
+    *,
+    active_page: str = "overview",
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    # On live Security Alerts refreshes, skip redundant 1000-row table scans when cached alerts are already loaded
+    if active_page == "alerts" and st.session_state.get("alerts_cache_df") is not None:
+        wm = get_alerts_watermark(paths.db_path)
+        cached_df = st.session_state["alerts_cache_df"]
+        alerts_data = (
+            cached_df,
+            {
+                "db_exists": wm["db_exists"],
+                "table_exists": wm["table_exists"],
+                "status": wm["status"],
+                "message": wm["message"],
+                "total_matching": int(wm.get("total_count", len(cached_df))),
+                "max_id": int(wm.get("max_id", 0)),
+            },
+        )
+        overview = load_overview_telemetry(paths, include_capabilities=True, alerts_data=alerts_data)
+    else:
+        alerts_data = query_alerts_dataframe(paths.db_path, limit=1000)
+        overview = load_overview_telemetry(paths, include_capabilities=True, alerts_data=alerts_data)
     sess_state = session_mgr.get_state()
 
     if sess_state.get("running"):
@@ -131,7 +166,12 @@ def _render_main_content(
     elif active_page == "live":
         render_live_network_page(paths=paths, session_mgr=session_mgr, overview=overview)
     elif active_page == "alerts":
-        render_security_alerts_page(paths=paths, overview=overview)
+        external_running = (overview.get("live_status") or {}).get("capture_status") == "running"
+        render_security_alerts_page(
+            paths=paths,
+            overview=overview,
+            is_monitoring_active=bool(sess_state.get("running", False)) or external_running,
+        )
     elif active_page == "threat_analysis":
         render_threat_analysis_page(paths=paths, overview=overview)
     elif active_page == "system_health":
@@ -169,26 +209,56 @@ def main() -> None:
         active_page = "overview"
         st.session_state["active_page"] = active_page
 
-    paths = ui_service.get_default_paths(ROOT_DIR)
-    session_mgr = _get_session_manager(str(ROOT_DIR))
-    if session_mgr.paths != paths:
-        session_mgr = CaptureSessionManager(paths)
-    overview, sess_state = _load_merged_overview(paths, session_mgr)
+    base_paths = ui_service.get_default_paths(ROOT_DIR)
+    if ui_service.is_public_cloud_env():
+        import tempfile
+        import uuid
+
+        seed_dir = Path(_get_cloud_seed_dir(str(ROOT_DIR)))
+        seed_paths = ui_service.build_isolated_paths(base_paths, seed_dir)
+        sid = st.session_state.get("nids_cloud_session_id")
+        if not sid:
+            sid = uuid.uuid4().hex[:12]
+            st.session_state["nids_cloud_session_id"] = sid
+        session_root = Path(tempfile.gettempdir()) / "sentinel_nids_cloud_sessions"
+        session_dir = session_root / sid
+        if not session_dir.exists():
+            ui_service.cleanup_stale_session_workspaces(session_root)
+        paths = ui_service.build_isolated_paths(base_paths, session_dir, seed_paths=seed_paths)
+        mgr = st.session_state.get("nids_cloud_session_mgr")
+        if not isinstance(mgr, CaptureSessionManager) or mgr.paths != paths:
+            mgr = CaptureSessionManager(paths)
+            st.session_state["nids_cloud_session_mgr"] = mgr
+        session_mgr = mgr
+        st.session_state["nids_public_cloud_mode"] = True
+    else:
+        paths = base_paths
+        session_mgr = _get_session_manager(str(ROOT_DIR))
+        if session_mgr.paths != paths:
+            session_mgr = CaptureSessionManager(paths)
+        st.session_state["nids_public_cloud_mode"] = False
+    overview, sess_state = _load_merged_overview(paths, session_mgr, active_page=active_page)
 
     total_alerts = int(overview.get("total_alerts", 0))
     inject_soc_theme(active_page=active_page, alert_count=total_alerts)
     active_page = render_sidebar(active_page=active_page, total_alerts=total_alerts)
 
     is_running = bool(sess_state.get("running", False))
+    external_running = (overview.get("live_status") or {}).get("capture_status") == "running"
     auto_refresh = bool(st.session_state.get("auto_refresh_live", True))
+    alerts_watch = (active_page == "alerts") and bool(st.session_state.get("alerts_live_watch", False))
     interval_s = int(st.session_state.get("refresh_interval_s", 2))
+    if active_page == "alerts":
+        interval_s = max(1, min(2, interval_s))
+    should_refresh = ((is_running or external_running) and auto_refresh) or alerts_watch
 
-    if is_running and auto_refresh:
+    if should_refresh:
         @st.fragment(run_every=interval_s)
         def _live_panel() -> None:
-            fresh_overview, fresh_sess = _load_merged_overview(paths, session_mgr)
+            cur_page = str(st.session_state.get("active_page", active_page))
+            fresh_overview, fresh_sess = _load_merged_overview(paths, session_mgr, active_page=cur_page)
             _render_main_content(
-                active_page=str(st.session_state.get("active_page", active_page)),
+                active_page=cur_page,
                 paths=paths,
                 session_mgr=session_mgr,
                 overview=fresh_overview,

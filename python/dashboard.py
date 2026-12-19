@@ -1,4 +1,4 @@
-"""Milestone 6: Lightweight real-data HTTP & CLI monitoring dashboard (stdlib only)."""
+"""Lightweight real-data HTTP & CLI monitoring dashboard (stdlib only)."""
 
 from __future__ import annotations
 

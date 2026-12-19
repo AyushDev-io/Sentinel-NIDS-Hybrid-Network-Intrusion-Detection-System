@@ -354,6 +354,9 @@ def inject_soc_theme(*, active_page: str, alert_count: int = 0) -> None:
         gap: 0.85rem;
         margin-bottom: 0.15rem;
     }}
+    .soc-kpi-grid-5 {{
+        grid-template-columns: repeat(5, minmax(0, 1fr));
+    }}
     .soc-kpi-card {{
         background: linear-gradient(180deg, {PALETTE["bg_card_top"]} 0%, {PALETTE["bg_card"]} 100%);
         border: 1px solid {PALETTE["border"]};
@@ -468,8 +471,70 @@ def inject_soc_theme(*, active_page: str, alert_count: int = 0) -> None:
         vertical-align: middle;
         white-space: nowrap;
     }}
+    .soc-table tbody tr {{
+        transition: background 120ms ease;
+    }}
+    .soc-table tbody tr:hover {{
+        background: rgba(20, 184, 166, 0.08);
+    }}
+    .soc-table tbody tr.soc-alert-row-new {{
+        background: rgba(20, 184, 166, 0.09);
+        box-shadow: inset 3px 0 0 {PALETTE["teal_bright"]};
+    }}
+    .soc-table tbody tr.soc-alert-row-selected {{
+        background: rgba(56, 189, 248, 0.11);
+        box-shadow: inset 3px 0 0 {PALETTE["cyan"]};
+    }}
     .soc-table tr:last-child td {{
         border-bottom: none;
+    }}
+    .soc-new-pill {{
+        display: inline-flex;
+        align-items: center;
+        padding: 1px 7px;
+        border-radius: 999px;
+        font-size: 0.67rem;
+        font-weight: 700;
+        letter-spacing: 0.04em;
+        background: rgba(20, 184, 166, 0.20);
+        color: #5EEAD4;
+        border: 1px solid rgba(45, 212, 191, 0.45);
+    }}
+    .soc-stored-pill {{
+        display: inline-flex;
+        align-items: center;
+        padding: 1px 7px;
+        border-radius: 999px;
+        font-size: 0.67rem;
+        font-weight: 600;
+        background: rgba(100, 116, 139, 0.14);
+        color: #94A3B8;
+        border: 1px solid rgba(100, 116, 139, 0.26);
+    }}
+    .soc-live-strip {{
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.85rem;
+        flex-wrap: wrap;
+        padding: 0.56rem 0.95rem;
+        border-radius: 10px;
+        background: rgba(12, 20, 36, 0.92);
+        border: 1px solid {PALETTE["border"]};
+        font-size: 0.80rem;
+        color: {PALETTE["text_secondary"]};
+    }}
+    .soc-latest-banner {{
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 0.75rem;
+        flex-wrap: wrap;
+        padding: 0.58rem 0.95rem;
+        border-radius: 10px;
+        background: linear-gradient(90deg, rgba(16, 26, 46, 0.95) 0%, rgba(14, 34, 52, 0.82) 100%);
+        border: 1px solid rgba(45, 212, 191, 0.28);
+        font-size: 0.81rem;
     }}
     .soc-mono {{
         font-family: "JetBrains Mono", "Cascadia Code", "Consolas", monospace;
@@ -657,12 +722,14 @@ def inject_soc_theme(*, active_page: str, alert_count: int = 0) -> None:
 
     /* Responsive Breakpoints */
     @media (max-width: 1120px) {{
-        .soc-kpi-grid {{
+        .soc-kpi-grid,
+        .soc-kpi-grid-5 {{
             grid-template-columns: repeat(2, minmax(0, 1fr));
         }}
     }}
     @media (max-width: 720px) {{
-        .soc-kpi-grid {{
+        .soc-kpi-grid,
+        .soc-kpi-grid-5 {{
             grid-template-columns: 1fr;
         }}
         .block-container {{

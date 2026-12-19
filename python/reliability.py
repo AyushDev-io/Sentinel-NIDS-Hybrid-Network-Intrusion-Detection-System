@@ -1,4 +1,4 @@
-"""Milestone 5: Detection reliability, reputation tracking, confidence calibration, and telemetry."""
+"""Detection reliability, reputation tracking, confidence calibration, and telemetry."""
 
 from __future__ import annotations
 
@@ -20,40 +20,68 @@ SEVERITY_RISK_INCREMENT = {
 }
 
 
+def _read_posix_rss_mib() -> float:
+    """Read current process resident set size (MiB) on Linux/macOS without external dependencies."""
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as handle:
+            for line in handle:
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return float(parts[1]) / 1024.0
+    except OSError:
+        pass
+
+    try:
+        import resource
+        import sys
+
+        usage = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        divisor = 1024.0 * 1024.0 if sys.platform == "darwin" else 1024.0
+        return float(usage) / divisor
+    except Exception:
+        return 0.0
+
+
 def get_system_resource_usage() -> dict[str, float]:
-    """Read real process RSS memory (MiB) and CPU time (s) using Windows ctypes APIs."""
+    """Read real process RSS memory (MiB) and CPU time (s) cross-platform."""
+    import os
+
     rss_mib = 0.0
     cpu_seconds = 0.0
-    try:
-        class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
-            _fields_ = [
-                ("cb", ctypes.c_ulong),
-                ("PageFaultCount", ctypes.c_ulong),
-                ("PeakWorkingSetSize", ctypes.c_size_t),
-                ("WorkingSetSize", ctypes.c_size_t),
-                ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
-                ("QuotaPagedPoolUsage", ctypes.c_size_t),
-                ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
-                ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
-                ("PagefileUsage", ctypes.c_size_t),
-                ("PeakPagefileUsage", ctypes.c_size_t),
-            ]
+    if os.name == "nt":
+        try:
+            class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("cb", ctypes.c_ulong),
+                    ("PageFaultCount", ctypes.c_ulong),
+                    ("PeakWorkingSetSize", ctypes.c_size_t),
+                    ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t),
+                    ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
 
-        pmc = _PROCESS_MEMORY_COUNTERS()
-        pmc.cb = ctypes.sizeof(pmc)
-        k32 = ctypes.windll.kernel32
-        k32.GetCurrentProcess.restype = ctypes.c_void_p
-        h_proc = k32.GetCurrentProcess()
+            pmc = _PROCESS_MEMORY_COUNTERS()
+            pmc.cb = ctypes.sizeof(pmc)
+            k32 = ctypes.windll.kernel32
+            k32.GetCurrentProcess.restype = ctypes.c_void_p
+            h_proc = k32.GetCurrentProcess()
 
-        fn = getattr(k32, "K32GetProcessMemoryInfo", None)
-        if fn is None:
-            fn = ctypes.windll.psapi.GetProcessMemoryInfo
-        fn.argtypes = [ctypes.c_void_p, ctypes.POINTER(_PROCESS_MEMORY_COUNTERS), ctypes.c_ulong]
-        fn.restype = ctypes.c_int
-        if fn(h_proc, ctypes.byref(pmc), pmc.cb):
-            rss_mib = pmc.WorkingSetSize / (1024.0 * 1024.0)
-    except Exception:
-        pass
+            fn = getattr(k32, "K32GetProcessMemoryInfo", None)
+            if fn is None:
+                fn = ctypes.windll.psapi.GetProcessMemoryInfo
+            fn.argtypes = [ctypes.c_void_p, ctypes.POINTER(_PROCESS_MEMORY_COUNTERS), ctypes.c_ulong]
+            fn.restype = ctypes.c_int
+            if fn(h_proc, ctypes.byref(pmc), pmc.cb):
+                rss_mib = pmc.WorkingSetSize / (1024.0 * 1024.0)
+        except Exception:
+            pass
+    else:
+        rss_mib = _read_posix_rss_mib()
 
     try:
         cpu_seconds = time.process_time()

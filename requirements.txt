@@ -1,9 +1,9 @@
-# Core NIDS & SOC Frontend dependencies (Python 3.14 verified)
+# Core NIDS & SOC Frontend dependencies (Streamlit Cloud: select Python 3.14 in Advanced settings)
 pytest>=9.0.0
-numpy>=2.5.0
-pandas>=3.0.0
-scikit-learn>=1.9.0
-scipy>=1.18.0
-joblib>=1.5.0
+numpy>=2.5.0,<3.0.0
+pandas>=3.0.0,<4.0.0
+scikit-learn==1.10.0
+scipy>=1.18.0,<2.0.0
+joblib>=1.5.0,<2.0.0
 streamlit>=1.68.0
 plotly>=7.2.0

@@ -1,4 +1,4 @@
-"""Milestone 1: Live packet capture abstraction (Npcap ctypes, Windows raw socket, PCAP fallback)."""
+"""Live packet capture abstraction (Npcap ctypes, Windows raw socket, PCAP fallback)."""
 
 from __future__ import annotations
 
