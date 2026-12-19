@@ -1,7 +1,8 @@
-"""Streamlit SOC frontend startup, integration, edge cases, and non-blocking replay tests."""
+"""Streamlit SOC frontend startup, integration, edge cases, telemetry bounds, and AppTest suites."""
 
 from __future__ import annotations
 
+import json
 import shutil
 import time
 from pathlib import Path
@@ -10,16 +11,23 @@ import pytest
 from streamlit.testing.v1 import AppTest
 
 from python.alert_storage import init_alerts_db, save_alert
+from python.common import build_eth_ipv4_icmp, build_eth_ipv4_tcp, build_eth_ipv4_udp, write_pcap
+from python.live_capture import PcapReplayStreamSource
+from python.streaming_pipeline import StreamingDetectionRunner
 from python.ui_service import (
     CaptureSessionManager,
     NidsPaths,
     check_models_status,
+    evaluate_detection_engine_status,
     generate_controlled_demo_pcap,
     get_default_paths,
     get_system_inventory,
     load_analytics_data,
     load_overview_telemetry,
+    load_recent_log_events,
+    parse_detection_layers,
     query_alerts_dataframe,
+    read_live_status_safe,
 )
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -68,6 +76,7 @@ def test_missing_database_and_missing_models_handled_gracefully(tmp_path: Path) 
     overview = load_overview_telemetry(paths, include_capabilities=False)
     assert overview["operational_status"] == "DEGRADED (MISSING MODELS)"
     assert overview["total_alerts"] == 0
+    assert overview["engine_health"]["overall_label"] == "DEGRADED"
 
     analytics = load_analytics_data(paths)
     assert analytics["alerts_df"].empty
@@ -98,7 +107,7 @@ def test_database_integration_and_alert_filtering(tmp_path: Path) -> None:
             "src_ip": "192.168.1.50",
             "dst_ip": "10.0.0.99",
             "protocol": "UDP",
-            "reason": "UDP flood burst",
+            "reason": "[L1_FLOW+L2_WINDOW] UDP flood burst",
         },
         db_path=paths.db_path,
     )
@@ -121,7 +130,7 @@ def test_database_integration_and_alert_filtering(tmp_path: Path) -> None:
             "src_ip": "192.168.1.90",
             "dst_ip": "10.0.0.50",
             "protocol": "TCP",
-            "reason": "Multi-port SYN probe",
+            "reason": "[L3_CORRELATION] Multi-port SYN probe",
         },
         db_path=paths.db_path,
     )
@@ -181,7 +190,6 @@ def test_nonblocking_demo_replay_and_offline_csv_integration(tmp_path: Path) -> 
     assert launch["started"] is True
     assert launch["is_demo_data"] is True
 
-    # Wait briefly for unpaced replay thread to finish cleanly
     deadline = time.time() + 10.0
     while mgr.is_running() and time.time() < deadline:
         time.sleep(0.1)
@@ -192,24 +200,188 @@ def test_nonblocking_demo_replay_and_offline_csv_integration(tmp_path: Path) -> 
     assert state["last_result"] is not None
     assert state["last_result"]["windows_processed"] >= 5
     assert state["last_result"]["alerts_saved"] >= 1
+    assert len(state["live_status"].get("recent_windows", [])) >= 5
+    assert len(state["live_status"].get("recent_flows", [])) >= 1
+    assert state["live_status"].get("protocol_counts")
 
-    # Verify offline CSV integration reuses run_detection_and_alerting cleanly
     off_res = mgr.run_offline_csv(paths.sample_csv_path)
     assert off_res["windows_processed"] >= 1
 
 
-def test_live_capture_honest_capability_guard_and_frontend_renders_all_pages(tmp_path: Path) -> None:
+def test_bounded_telemetry_caps_and_no_raw_payloads(tmp_path: Path) -> None:
+    paths = _temp_paths(tmp_path)
+    pcap_path = tmp_path / "many_windows.pcap"
+    base_ts = 1700500000
+    records: list[tuple[int, int, bytes]] = []
+    # 130 distinct 1s windows, final window has 35 distinct flows
+    for s in range(130):
+        ts = base_ts + s
+        if s < 129:
+            records.append((ts, 1000, build_eth_ipv4_tcp("192.168.1.10", "10.0.0.5", 41000, 443, payload=64)))
+            records.append((ts, 2000, build_eth_ipv4_udp("192.168.1.11", "8.8.8.8", 53000, 53, payload=48)))
+            records.append((ts, 3000, build_eth_ipv4_icmp("192.168.1.12", "10.0.0.1")))
+        else:
+            for j in range(35):
+                records.append((ts, j * 1000, build_eth_ipv4_tcp(f"192.168.2.{10 + j}", "10.0.0.5", 42000 + j, 80 + j, payload=40)))
+    write_pcap(pcap_path, records)
+
+    runner = StreamingDetectionRunner(
+        models_dir=paths.models_dir,
+        db_path=paths.db_path,
+        status_path=paths.status_path,
+        stats_path=paths.stats_path,
+        log_path=paths.log_path,
+        dedup_cooldown_seconds=30,
+    )
+    src = PcapReplayStreamSource(pcap_path, realtime_pacing=False, max_queue_size=4096)
+    runner.run_source(src, source_label="cap_test", stop_on_eof=True)
+
+    live, meta = read_live_status_safe(paths.status_path)
+    assert meta["status"] == "ok"
+    assert len(live["recent_windows"]) == 120
+    assert len(live["recent_flows"]) == 25
+    assert live["protocol_counts"]["TCP"] == 129 + 35
+    assert live["protocol_counts"]["UDP"] == 129
+    assert live["protocol_counts"]["ICMP"] == 129
+    for w in live["recent_windows"]:
+        assert "raw_bytes" not in w and "payload" not in w
+    for fl in live["recent_flows"]:
+        assert "raw_bytes" not in fl and "payload" not in fl
+
+
+def test_malformed_telemetry_and_layer_parsing_resilience(tmp_path: Path) -> None:
+    paths = _temp_paths(tmp_path)
+    paths.status_path.write_text("{corrupt json", encoding="utf-8")
+    paths.log_path.write_text(
+        '{"timestamp_utc":"2026-12-18T10:00:00Z","level":"ERROR","event_type":"test_err","message":"sample err"}\n'
+        'not-json-line\n',
+        encoding="utf-8",
+    )
+
+    live, meta = read_live_status_safe(paths.status_path)
+    assert meta["status"] == "malformed"
+    assert live["recent_windows"] == []
+    assert live["recent_flows"] == []
+    assert live["protocol_counts"] == {}
+
+    overview = load_overview_telemetry(paths, include_capabilities=False)
+    assert overview["telemetry_meta"]["status"] == "malformed"
+    assert overview["engine_health"]["overall_label"] == "DEGRADED"
+
+    events, log_sum = load_recent_log_events(paths.log_path, limit=50)
+    assert log_sum["error_count"] == 1
+    assert log_sum["malformed_lines"] == 1
+    assert len(events) == 1
+
+    assert parse_detection_layers("[L1_FLOW+L2_WINDOW] High-rate UDP flood") == ["L1 Flow", "L2 Window ML"]
+    assert parse_detection_layers("[L3_CORRELATION] Slow scan") == ["L3 Temporal"]
+    assert parse_detection_layers("ML IsolationForest anomaly") == ["L2 Window ML"]
+
+    eng = evaluate_detection_engine_status(
+        model_info=overview["model_info"],
+        live_status=live,
+        telemetry_meta=meta,
+        caps={},
+        is_session_running=False,
+    )
+    assert [c["name"] for c in eng["components"]] == [
+        "L1 Flow Rules",
+        "L2 Window ML",
+        "L3 Temporal Correlation",
+        "Packet Capture",
+    ]
+
+
+def test_live_capture_honest_capability_guard_and_frontend_renders_all_pages(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     paths = _temp_paths(tmp_path)
     mgr = CaptureSessionManager(paths)
-    # Without Npcap or elevated raw socket, live NIC mode must raise rather than fabricate capture
     with pytest.raises(RuntimeError, match="Live NIC capture is unavailable"):
         mgr.start_session(mode="live_nic")
 
+    # Populate temp DB & live_status.json so populated charts, tables, and detail inspector are tested too
+    save_alert(
+        {
+            "timestamp": "2026-12-18T12:00:00Z",
+            "window_start": "2026-12-18T12:00:00Z",
+            "window_end": "2026-12-18T12:00:01Z",
+            "prediction": "ANOMALOUS",
+            "anomaly_score": -0.175,
+            "packet_count": 1400,
+            "total_bytes": 700000,
+            "packets_per_second": 1400.0,
+            "bytes_per_second": 700000.0,
+            "tcp_packet_count": 0,
+            "udp_packet_count": 1400,
+            "source": "demo_replay",
+            "severity": "CRITICAL",
+            "detection_type": "DOS_FLOOD",
+            "src_ip": "192.168.1.50",
+            "dst_ip": "10.0.0.99",
+            "protocol": "UDP",
+            "reason": "[L1_FLOW+L2_WINDOW] High-rate UDP flood pattern",
+        },
+        db_path=paths.db_path,
+    )
+    paths.status_path.write_text(
+        json.dumps(
+            {
+                "updated_at_utc": "2026-12-18T12:00:01Z",
+                "capture_status": "stopped",
+                "capture": {"mode": "fallback_pcap_stream", "running": False, "packets_captured": 1420, "packets_dropped": 0, "capture_errors": 0},
+                "buffer": {"late_packets_dropped": 0, "windows_evicted_by_cap": 0},
+                "windows_processed": 4,
+                "normal_windows": 3,
+                "anomalous_windows": 1,
+                "alerts_saved": 1,
+                "throughput_pps": 1400.0,
+                "throughput_bps": 700000.0,
+                "active_flows": 2,
+                "avg_latency_ms": 1.8,
+                "peak_latency_ms": 3.2,
+                "protocol_counts": {"TCP": 18, "UDP": 1400, "ICMP": 2},
+                "recent_windows": [
+                    {"window_start_utc": f"2026-12-18T11:59:5{i}Z", "packet_count": 10 + i, "packets_per_second": 10.0 + i, "bytes_per_second": 1000.0, "tcp_packets": 8, "udp_packets": 2, "icmp_packets": 0, "other_packets": 0, "packets_in": 0, "packets_out": 0, "active_flows": 2, "prediction": "NORMAL", "detection_type": "NORMAL", "severity": "NONE", "anomaly_score": 0.05, "active_layers": [], "detection_latency_ms": 1.2}
+                    for i in range(4)
+                ],
+                "recent_flows": [
+                    {"window_start_utc": "2026-12-18T12:00:00Z", "src_ip": "192.168.1.50", "dst_ip": "10.0.0.99", "dst_port": 53, "protocol": "UDP", "packets": 1400, "bytes": 700000, "packets_per_sec": 1400.0, "duration_ms": 800.0, "syn_flag_count": 0, "ack_flag_count": 0, "rst_flag_count": 0, "fin_flag_count": 0, "window_prediction": "ANOMALOUS"}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("python.ui_service.get_default_paths", lambda root_dir=None: paths)
+
     app_path = str(ROOT_DIR / "frontend" / "app.py")
-    at = AppTest.from_file(app_path, default_timeout=20)
+    at = AppTest.from_file(app_path, default_timeout=25)
     at.run()
     assert not at.exception
 
-    for slug in ["dashboard", "live", "alerts", "analytics"]:
+    for slug in ["overview", "live", "alerts", "threat_analysis", "system_health", "settings", "about"]:
         at.button(key=f"nav_{slug}").click().run()
         assert not at.exception, f"Streamlit AppTest raised exception on page '{slug}': {at.exception}"
+
+    # Verify interactive filter on Security Alerts and View All shortcut on Overview
+    at.button(key="nav_alerts").click().run()
+    assert not at.exception
+    at.selectbox(key="alerts_filter_severity").set_value("CRITICAL").run()
+    assert not at.exception
+
+    at.button(key="nav_overview").click().run()
+    assert not at.exception
+    # Assert populated DB & live telemetry actually rendered into Overview
+    md_text = "\n".join(m.value for m in at.markdown)
+    assert "1,420" in md_text or "1,400" in md_text
+    assert "DOS_FLOOD" in md_text
+
+    at.button(key="overview_view_all_alerts").click().run()
+    assert not at.exception
+    assert at.session_state["active_page"] == "alerts"
+
+    # Verify Inspect Alert shortcut sets selected_alert_id cleanly
+    at.button(key="nav_overview").click().run()
+    assert not at.exception
+    at.button(key="overview_inspect_alert_btn").click().run()
+    assert not at.exception
+    assert at.session_state["active_page"] == "alerts"
+    assert at.session_state["selected_alert_id"] == 1

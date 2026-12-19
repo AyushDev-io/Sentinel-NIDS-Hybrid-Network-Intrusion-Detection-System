@@ -7,14 +7,17 @@ import sqlite3
 import subprocess
 import threading
 import time
+from collections import deque
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
 
 try:
+    from python.advanced_detection import DEFAULT_CONFIG as DETECTION_RULE_CONFIG
     from python.alert_storage import (
         ALERT_COLUMNS,
         DEFAULT_ALERTS_DB,
@@ -41,10 +44,12 @@ try:
         build_eth_ipv4_udp,
         write_pcap,
     )
+    from python.multilevel_detector import FlowRuleConfig
     from python.predict import load_model_artifacts
     from python.reliability import PASSIVE_MODE_ONLY, get_system_resource_usage
     from python.streaming_pipeline import StreamingDetectionRunner
 except ModuleNotFoundError:
+    from advanced_detection import DEFAULT_CONFIG as DETECTION_RULE_CONFIG
     from alert_storage import (
         ALERT_COLUMNS,
         DEFAULT_ALERTS_DB,
@@ -71,6 +76,7 @@ except ModuleNotFoundError:
         build_eth_ipv4_udp,
         write_pcap,
     )
+    from multilevel_detector import FlowRuleConfig
     from predict import load_model_artifacts
     from reliability import PASSIVE_MODE_ONLY, get_system_resource_usage
     from streaming_pipeline import StreamingDetectionRunner
@@ -120,6 +126,338 @@ def _read_json_safe(path: Path, default: Any) -> Any:
         return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return default
+
+
+def _parse_utc_epoch(ts_str: str | None) -> float | None:
+    if not ts_str or not isinstance(ts_str, str):
+        return None
+    try:
+        cleaned = ts_str.strip().replace("Z", "+00:00")
+        return datetime.fromisoformat(cleaned).timestamp()
+    except (ValueError, TypeError):
+        return None
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _safe_float(value: Any, default: float = 0.0) -> float:
+    try:
+        val = float(value)
+        return val if val == val else default
+    except (TypeError, ValueError):
+        return default
+
+
+def read_live_status_safe(status_path: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    """
+    Read and sanitize live_status.json safely, enforcing bounded telemetry caps.
+
+    Handles missing, empty, or malformed JSON files gracefully without raising.
+    """
+    base_status: dict[str, Any] = {
+        "capture_status": "idle",
+        "recent_windows": [],
+        "protocol_counts": {},
+        "recent_flows": [],
+    }
+    path = Path(status_path)
+    if not path.exists():
+        return base_status, {
+            "status": "missing",
+            "message": f"Live telemetry file '{path.name}' has not been created yet.",
+            "updated_at_utc": None,
+            "age_seconds": None,
+        }
+
+    try:
+        raw_text = path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return base_status, {
+            "status": "io_error",
+            "message": f"Unable to read live telemetry file: {exc}",
+            "updated_at_utc": None,
+            "age_seconds": None,
+        }
+
+    if not raw_text.strip():
+        return base_status, {
+            "status": "empty",
+            "message": "Live telemetry file is empty.",
+            "updated_at_utc": None,
+            "age_seconds": None,
+        }
+
+    try:
+        loaded = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        return base_status, {
+            "status": "malformed",
+            "message": f"Malformed live telemetry JSON ignored ({exc.msg}).",
+            "updated_at_utc": None,
+            "age_seconds": None,
+        }
+
+    if not isinstance(loaded, dict):
+        return base_status, {
+            "status": "malformed",
+            "message": "Malformed live telemetry payload (expected JSON object).",
+            "updated_at_utc": None,
+            "age_seconds": None,
+        }
+
+    sanitized = dict(loaded)
+    raw_windows = loaded.get("recent_windows")
+    clean_windows: list[dict[str, Any]] = []
+    if isinstance(raw_windows, list):
+        for item in raw_windows[-120:]:
+            if isinstance(item, dict):
+                clean_windows.append(item)
+    sanitized["recent_windows"] = clean_windows
+
+    raw_flows = loaded.get("recent_flows")
+    clean_flows: list[dict[str, Any]] = []
+    if isinstance(raw_flows, list):
+        for item in raw_flows[-25:]:
+            if isinstance(item, dict):
+                clean_flows.append(item)
+    sanitized["recent_flows"] = clean_flows
+
+    raw_protos = loaded.get("protocol_counts")
+    clean_protos: dict[str, int] = {}
+    if isinstance(raw_protos, dict):
+        for key, val in raw_protos.items():
+            cnt = _safe_int(val, -1)
+            if cnt >= 0:
+                clean_protos[str(key).upper()] = cnt
+    sanitized["protocol_counts"] = clean_protos
+
+    updated_utc = loaded.get("updated_at_utc") if isinstance(loaded.get("updated_at_utc"), str) else None
+    epoch = _parse_utc_epoch(updated_utc)
+    age_s = max(0.0, datetime.now(timezone.utc).timestamp() - epoch) if epoch is not None else None
+
+    return sanitized, {
+        "status": "ok",
+        "message": None,
+        "updated_at_utc": updated_utc,
+        "age_seconds": round(age_s, 1) if age_s is not None else None,
+    }
+
+
+def parse_detection_layers(reason: str | None, source: str = "") -> list[str]:
+    """
+    Extract verified detection-layer labels from persisted alert reason text.
+
+    Does not fabricate layer activations or confidence metrics when absent.
+    """
+    text = str(reason or "").strip()
+    layers: list[str] = []
+    if "L1_FLOW" in text:
+        layers.append("L1 Flow")
+    if "L2_WINDOW" in text:
+        layers.append("L2 Window ML")
+    if "L3_CORRELATION" in text:
+        layers.append("L3 Temporal")
+    if layers:
+        return layers
+
+    lowered = text.lower()
+    if "temporally correlated" in lowered:
+        return ["L2 Window ML", "Batch Temporal"]
+    if "isolationforest" in lowered or "ml " in lowered:
+        return ["L2 Window ML"]
+    if any(tok in lowered for tok in ("flood pattern", "port scan", "brute-force", "burst")):
+        return ["L2 Behavioral Rules"]
+    if source:
+        return ["Detection Pipeline"]
+    return ["Unknown Layer"]
+
+
+def load_recent_log_events(log_path: Path, *, limit: int = 100) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Read tail JSON-lines events from logs/nids.log safely without loading large logs."""
+    path = Path(log_path)
+    if not path.exists():
+        return [], {"exists": False, "error_count": 0, "warning_count": 0, "malformed_lines": 0, "total_read": 0}
+
+    tail_lines: deque[str] = deque(maxlen=max(1, int(limit)))
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if line.strip():
+                    tail_lines.append(line.strip())
+    except OSError as exc:
+        return [], {
+            "exists": True,
+            "error_count": 1,
+            "warning_count": 0,
+            "malformed_lines": 0,
+            "total_read": 0,
+            "read_error": str(exc),
+        }
+
+    events: list[dict[str, Any]] = []
+    malformed = 0
+    errors = 0
+    warnings = 0
+    for raw in reversed(tail_lines):
+        try:
+            obj = json.loads(raw)
+        except json.JSONDecodeError:
+            malformed += 1
+            continue
+        if not isinstance(obj, dict):
+            malformed += 1
+            continue
+        lvl = str(obj.get("level", "INFO")).upper()
+        if lvl == "ERROR":
+            errors += 1
+        elif lvl == "WARNING":
+            warnings += 1
+        events.append(obj)
+
+    return events, {
+        "exists": True,
+        "error_count": errors,
+        "warning_count": warnings,
+        "malformed_lines": malformed,
+        "total_read": len(events),
+    }
+
+
+def evaluate_detection_engine_status(
+    *,
+    model_info: dict[str, Any],
+    live_status: dict[str, Any],
+    telemetry_meta: dict[str, Any],
+    caps: dict[str, Any],
+    is_session_running: bool,
+    db_meta: dict[str, Any] | None = None,
+    mon_stats: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Compute honest operational statuses for L1, L2, L3, Packet Capture, and overall engine health."""
+    live_cap = live_status.get("capture") if isinstance(live_status.get("capture"), dict) else {}
+    live_running = bool(is_session_running) or bool(live_cap.get("running", False)) or (
+        live_status.get("capture_status") == "running"
+    )
+    cap_mode = str(live_cap.get("mode", "") or "")
+    cap_errors = _safe_int(live_cap.get("capture_errors", 0))
+    last_cap_err = live_cap.get("last_error")
+
+    l1_cfg = FlowRuleConfig()
+    models_ok = bool(model_info.get("models_available", False))
+    npcap_ok = bool(caps.get("npcap_installed", False))
+    raw_ok = bool(caps.get("raw_socket_available", False))
+
+    if live_running:
+        if cap_mode in {"npcap_live", "raw_socket_live"}:
+            cap_label = "Active (Live NIC)"
+        else:
+            cap_label = "Active (PCAP Replay)"
+        cap_state = "healthy" if cap_errors == 0 else "warning"
+    elif npcap_ok or raw_ok:
+        cap_label = "Standby (NIC Ready)"
+        cap_state = "standby"
+    else:
+        cap_label = "Standby (Replay Only)"
+        cap_state = "standby"
+
+    if not models_ok:
+        l2_label = "Error (Models Missing)"
+        l2_state = "error"
+    elif live_running:
+        l2_label = "Active (Scoring)"
+        l2_state = "healthy"
+    else:
+        l2_label = "Standby (Verified)" if model_info.get("sha256_verified") else "Standby (Loaded)"
+        l2_state = "healthy"
+
+    l1_label = "Active" if live_running else "Standby (Ready)"
+    l3_label = "Active" if live_running else "Standby (Ready)"
+
+    components = [
+        {
+            "id": "L1",
+            "name": "L1 Flow Rules",
+            "status": l1_label,
+            "state": "healthy" if live_running else "standby",
+            "detail": f"SYN>={l1_cfg.syn_flood_min_syn}, Flow>={int(l1_cfg.flow_flood_min_pps)} pkt/s",
+        },
+        {
+            "id": "L2",
+            "name": "L2 Window ML",
+            "status": l2_label,
+            "state": l2_state,
+            "detail": f"{model_info.get('algorithm', 'IsolationForest')} ({model_info.get('feature_count', 0)}f)"
+            if models_ok
+            else str(model_info.get("error") or "Artifacts unavailable"),
+        },
+        {
+            "id": "L3",
+            "name": "L3 Temporal Correlation",
+            "status": l3_label,
+            "state": "healthy" if live_running else "standby",
+            "detail": "5-window horizon (>=12 ports)",
+        },
+        {
+            "id": "CAP",
+            "name": "Packet Capture",
+            "status": cap_label,
+            "state": cap_state,
+            "detail": (
+                f"{cap_mode or caps.get('recommended_mode', 'fallback_pcap_stream')}"
+                + (f" · Errors: {cap_errors}" if cap_errors else "")
+            ),
+        },
+    ]
+
+    # Deterministic health score from real verifiable subsystem checks (no fake numbers)
+    checks_passed = 0
+    total_checks = 4
+    if models_ok:
+        checks_passed += 1
+    if db_meta is None or db_meta.get("status") in {"ok", "missing_database", "missing_table"}:
+        checks_passed += 1
+    if telemetry_meta.get("status") in {"ok", "missing"}:
+        checks_passed += 1
+    if cap_errors == 0 and not last_cap_err:
+        checks_passed += 1
+
+    health_pct = int(round((checks_passed / total_checks) * 100))
+    total_mon_errors = _safe_int((mon_stats or {}).get("total_errors", 0))
+
+    if not models_ok:
+        overall_label = "DEGRADED"
+        overall_sub = str(model_info.get("error") or "Model artifacts unavailable")
+        overall_state = "error"
+    elif telemetry_meta.get("status") == "malformed":
+        overall_label = "DEGRADED"
+        overall_sub = str(telemetry_meta.get("message") or "Malformed live telemetry")
+        overall_state = "warning"
+    elif cap_errors > 0 or total_mon_errors > 0:
+        overall_label = "ATTENTION"
+        overall_sub = f"{cap_errors} capture error(s), {total_mon_errors} pipeline error(s)"
+        overall_state = "warning"
+    elif live_running:
+        overall_label = "HEALTHY"
+        overall_sub = "All detection layers active"
+        overall_state = "healthy"
+    else:
+        overall_label = "STANDBY"
+        overall_sub = "Models verified; awaiting capture stream"
+        overall_state = "healthy"
+
+    return {
+        "overall_label": overall_label,
+        "overall_sub": overall_sub,
+        "overall_state": overall_state,
+        "health_pct": health_pct,
+        "components": components,
+        "live_running": live_running,
+    }
 
 
 def _connect_ro(db_path: Path) -> sqlite3.Connection:
@@ -266,14 +604,21 @@ def check_models_status(models_dir: Path) -> dict[str, Any]:
     return info
 
 
-def load_overview_telemetry(paths: NidsPaths, *, include_capabilities: bool = True) -> dict[str, Any]:
+def load_overview_telemetry(
+    paths: NidsPaths,
+    *,
+    include_capabilities: bool = True,
+    alerts_data: tuple[pd.DataFrame, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """Assemble overview dashboard metrics from existing DB, JSON telemetry, and model state."""
     mon_stats = load_monitoring_stats(paths.stats_path)
-    live_status = _read_json_safe(paths.status_path, {"capture_status": "idle"})
-    if not isinstance(live_status, dict):
-        live_status = {"capture_status": "idle"}
+    live_status, telemetry_meta = read_live_status_safe(paths.status_path)
 
-    alerts_df, db_meta = query_alerts_dataframe(paths.db_path, limit=1000)
+    if alerts_data is not None:
+        alerts_df, db_meta = alerts_data
+    else:
+        alerts_df, db_meta = query_alerts_dataframe(paths.db_path, limit=1000)
+
     model_info = check_models_status(paths.models_dir)
     caps = probe_capture_capabilities() if include_capabilities else {}
     resources = get_system_resource_usage()
@@ -297,7 +642,12 @@ def load_overview_telemetry(paths: NidsPaths, *, include_capabilities: bool = Tr
         if not src_filtered.empty:
             grp = (
                 src_filtered.groupby("src_ip")
-                .agg(alert_count=("id", "count"), last_seen=("timestamp", "max"), peak_pps=("packets_per_second", "max"))
+                .agg(
+                    alert_count=("id", "count"),
+                    last_seen=("timestamp", "max"),
+                    peak_pps=("packets_per_second", "max"),
+                    worst_score=("anomaly_score", "min"),
+                )
                 .sort_values("alert_count", ascending=False)
                 .head(10)
                 .reset_index()
@@ -309,27 +659,80 @@ def load_overview_telemetry(paths: NidsPaths, *, include_capabilities: bool = Tr
 
     total_windows = int(mon_stats.get("total_windows_processed", 0))
     anomalous_windows = int(mon_stats.get("total_anomalous_windows", 0))
-    if live_running and "windows_processed" in live_status:
-        total_windows = max(total_windows, int(live_status.get("windows_processed", 0)))
-        anomalous_windows = max(anomalous_windows, int(live_status.get("anomalous_windows", 0)))
+    if "windows_processed" in live_status:
+        if live_running or total_windows == 0:
+            total_windows = max(total_windows, _safe_int(live_status.get("windows_processed", 0)))
+            anomalous_windows = max(anomalous_windows, _safe_int(live_status.get("anomalous_windows", 0)))
     benign_windows = max(0, total_windows - anomalous_windows)
 
     packets_processed = max(
-        int(mon_stats.get("total_rows_read", 0)),
-        int(live_cap.get("packets_captured", 0)),
+        _safe_int(mon_stats.get("total_rows_read", 0)),
+        _safe_int(live_cap.get("packets_captured", 0)),
     )
     if not alerts_df.empty:
         packets_processed = max(packets_processed, int(alerts_df["packet_count"].sum()))
+
+    recent_windows = list(live_status.get("recent_windows") or [])
+    recent_flows = list(live_status.get("recent_flows") or [])
+    live_proto_counts = dict(live_status.get("protocol_counts") or {})
+    protocol_source = "live_telemetry" if live_proto_counts else "none"
+    if not live_proto_counts:
+        traffic_summary = _read_json_safe(paths.traffic_summary_path, {})
+        if isinstance(traffic_summary, dict) and traffic_summary:
+            for key, label in (
+                ("tcp_packets", "TCP"),
+                ("udp_packets", "UDP"),
+                ("icmp_packets", "ICMP"),
+                ("other_packets", "OTHER"),
+            ):
+                val = _safe_int(traffic_summary.get(key, 0))
+                if val > 0:
+                    live_proto_counts[label] = val
+            if live_proto_counts:
+                protocol_source = "traffic_summary"
+        if not live_proto_counts and not alerts_df.empty:
+            tcp_sum = int(alerts_df["tcp_packet_count"].sum())
+            udp_sum = int(alerts_df["udp_packet_count"].sum())
+            total_sum = int(alerts_df["packet_count"].sum())
+            other_sum = max(0, total_sum - tcp_sum - udp_sum)
+            if tcp_sum > 0:
+                live_proto_counts["TCP"] = tcp_sum
+            if udp_sum > 0:
+                live_proto_counts["UDP"] = udp_sum
+            if other_sum > 0:
+                live_proto_counts["OTHER"] = other_sum
+            if live_proto_counts:
+                protocol_source = "alerts_history"
+
+    active_flows = _safe_int(live_status.get("active_flows", 0))
+    if active_flows == 0 and recent_windows:
+        active_flows = _safe_int(recent_windows[-1].get("active_flows", 0))
+    if active_flows == 0 and recent_flows:
+        active_flows = len(recent_flows)
+
+    engine_health = evaluate_detection_engine_status(
+        model_info=model_info,
+        live_status=live_status,
+        telemetry_meta=telemetry_meta,
+        caps=caps,
+        is_session_running=live_running,
+        db_meta=db_meta,
+        mon_stats=mon_stats,
+    )
 
     if not model_info["models_available"]:
         op_status = "DEGRADED (MISSING MODELS)"
     elif live_running:
         mode = str(live_cap.get("mode", "unknown"))
         op_status = "ACTIVE LIVE CAPTURE" if mode in {"npcap_live", "raw_socket_live"} else "ACTIVE DEMO PCAP STREAM"
-    elif db_meta["total_matching"] > 0:
+    elif db_meta["total_matching"] > 0 or recent_windows:
         op_status = "PASSIVE STANDBY (TELEMETRY READY)"
     else:
         op_status = "PASSIVE IDLE (NO ALERTS YET)"
+
+    processing_rate_pps = _safe_float(live_status.get("throughput_pps", 0.0))
+    if processing_rate_pps == 0.0 and not live_running:
+        processing_rate_pps = _safe_float(mon_stats.get("last_rows_per_sec", 0.0))
 
     return {
         "operational_status": op_status,
@@ -338,7 +741,12 @@ def load_overview_telemetry(paths: NidsPaths, *, include_capabilities: bool = Tr
         "model_info": model_info,
         "db_meta": db_meta,
         "total_packets_processed": packets_processed,
+        "active_flows": active_flows,
         "total_alerts": int(db_meta.get("total_matching", 0)),
+        "critical_alerts": by_severity["CRITICAL"],
+        "high_alerts": by_severity["HIGH"],
+        "medium_alerts": by_severity["MEDIUM"],
+        "low_alerts": by_severity["LOW"],
         "critical_high_alerts": by_severity["CRITICAL"] + by_severity["HIGH"],
         "total_windows": total_windows,
         "benign_windows": benign_windows,
@@ -346,11 +754,19 @@ def load_overview_telemetry(paths: NidsPaths, *, include_capabilities: bool = Tr
         "by_severity": by_severity,
         "by_type": by_type,
         "by_protocol": by_protocol,
+        "protocol_counts": live_proto_counts,
+        "protocol_source": protocol_source,
+        "recent_windows": recent_windows,
+        "recent_flows": recent_flows,
         "top_sources": top_sources,
         "recent_alerts": alerts_df.head(15),
         "all_alerts": alerts_df,
         "monitoring_stats": mon_stats,
         "live_status": live_status,
+        "telemetry_meta": telemetry_meta,
+        "engine_health": engine_health,
+        "processing_rate_pps": round(processing_rate_pps, 2),
+        "last_updated_utc": telemetry_meta.get("updated_at_utc") or mon_stats.get("last_run_utc"),
         "resources": resources,
         "capabilities": caps,
     }
@@ -371,9 +787,16 @@ def _format_comparison_rows(items: list[dict[str, Any]]) -> list[dict[str, Any]]
     ]
 
 
-def load_analytics_data(paths: NidsPaths) -> dict[str, Any]:
+def load_analytics_data(
+    paths: NidsPaths,
+    *,
+    alerts_data: tuple[pd.DataFrame, dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     """Prepare analytical breakdowns from SQLite alerts, traffic summary JSON, and model benchmark metrics."""
-    alerts_df, db_meta = query_alerts_dataframe(paths.db_path, limit=5000)
+    if alerts_data is not None:
+        alerts_df, db_meta = alerts_data
+    else:
+        alerts_df, db_meta = query_alerts_dataframe(paths.db_path, limit=5000)
     mon_stats = load_monitoring_stats(paths.stats_path)
     traffic_summary = _read_json_safe(paths.traffic_summary_path, {})
     model_cmp = _read_json_safe(paths.model_report_path, {})
@@ -420,8 +843,29 @@ def load_analytics_data(paths: NidsPaths) -> dict[str, Any]:
     benign_win = max(0, total_win - anom_win)
 
     trends_df = pd.DataFrame()
+    layer_counts: dict[str, int] = {}
+    source_summary_df = pd.DataFrame()
     if not alerts_df.empty:
         trends_df = alerts_df.sort_values("id", ascending=True).copy()
+        for reason_val, src_val in zip(trends_df["reason"].fillna(""), trends_df["source"].fillna("")):
+            for lyr in parse_detection_layers(str(reason_val), str(src_val)):
+                layer_counts[lyr] = layer_counts.get(lyr, 0) + 1
+        src_filtered = trends_df[trends_df["src_ip"].fillna("") != ""]
+        if not src_filtered.empty:
+            source_summary_df = (
+                src_filtered.groupby("src_ip")
+                .agg(
+                    alerts=("id", "count"),
+                    critical_count=("severity", lambda s: int((s.str.upper() == "CRITICAL").sum())),
+                    high_count=("severity", lambda s: int((s.str.upper() == "HIGH").sum())),
+                    peak_pps=("packets_per_second", "max"),
+                    worst_anomaly_score=("anomaly_score", "min"),
+                    categories=("detection_type", lambda s: ", ".join(sorted(set(s.dropna().astype(str))))),
+                    last_seen=("timestamp", "max"),
+                )
+                .sort_values(["alerts", "peak_pps"], ascending=[False, False])
+                .reset_index()
+            )
 
     return {
         "db_meta": db_meta,
@@ -430,6 +874,8 @@ def load_analytics_data(paths: NidsPaths) -> dict[str, Any]:
         "benign_windows": benign_win,
         "anomalous_windows": anom_win,
         "trends_df": trends_df,
+        "layer_counts": layer_counts,
+        "source_summary_df": source_summary_df,
         "window_model_comparison": pd.DataFrame(window_cmp_rows),
         "flow_model_comparison": pd.DataFrame(flow_cmp_rows),
         "monitoring_stats": mon_stats,
@@ -438,17 +884,32 @@ def load_analytics_data(paths: NidsPaths) -> dict[str, Any]:
 
 
 def get_system_inventory(paths: NidsPaths) -> dict[str, Any]:
-    """Collect model, database, C++ analyzer, capture capability, and configuration inventory."""
+    """Collect model, database, C++ analyzer, capture capability, telemetry, and error inventory."""
     model_info = check_models_status(paths.models_dir)
     caps = probe_capture_capabilities()
     resources = get_system_resource_usage()
     _, db_meta = query_alerts_dataframe(paths.db_path, limit=1)
     mon_stats = load_monitoring_stats(paths.stats_path)
+    live_status, telemetry_meta = read_live_status_safe(paths.status_path)
+    log_events, log_summary = load_recent_log_events(paths.log_path, limit=100)
 
     db_size_kib = round(paths.db_path.stat().st_size / 1024.0, 2) if paths.db_path.exists() else 0.0
     cpp_exists = paths.pcap_bin_path.exists()
     cpp_size_kib = round(paths.pcap_bin_path.stat().st_size / 1024.0, 2) if cpp_exists else 0.0
 
+    live_cap = live_status.get("capture") if isinstance(live_status.get("capture"), dict) else {}
+    live_running = bool(live_cap.get("running", False)) or live_status.get("capture_status") == "running"
+    engine_health = evaluate_detection_engine_status(
+        model_info=model_info,
+        live_status=live_status,
+        telemetry_meta=telemetry_meta,
+        caps=caps,
+        is_session_running=live_running,
+        db_meta=db_meta,
+        mon_stats=mon_stats,
+    )
+
+    l1_cfg = FlowRuleConfig()
     return {
         "passive_mode_only": PASSIVE_MODE_ONLY,
         "model_info": model_info,
@@ -468,6 +929,21 @@ def get_system_inventory(paths: NidsPaths) -> dict[str, Any]:
             "size_kib": cpp_size_kib,
         },
         "monitoring_stats": mon_stats,
+        "live_status": live_status,
+        "telemetry_meta": telemetry_meta,
+        "engine_health": engine_health,
+        "log_events": log_events,
+        "log_summary": log_summary,
+        "detection_thresholds": {
+            "iforest_threshold": model_info.get("threshold", 0.0),
+            "dos_min_pps_flood": DETECTION_RULE_CONFIG.dos_min_pps_flood,
+            "dos_min_pps_unconditional": DETECTION_RULE_CONFIG.dos_min_pps_unconditional,
+            "dos_min_bps_flood": DETECTION_RULE_CONFIG.dos_min_bps_flood,
+            "port_scan_min_ports_per_src": DETECTION_RULE_CONFIG.port_scan_min_ports_per_src,
+            "brute_force_min_auth_pkts": DETECTION_RULE_CONFIG.brute_force_min_auth_pkts,
+            "l1_syn_flood_min_syn": l1_cfg.syn_flood_min_syn,
+            "l1_flow_flood_min_pps": l1_cfg.flow_flood_min_pps,
+        },
         "config": {
             "models_dir": str(paths.models_dir),
             "stats_path": str(paths.stats_path),
@@ -687,23 +1163,22 @@ class CaptureSessionManager:
             last_error = self._last_error
             floor_id = self._session_alert_floor_id
 
-        live_json = _read_json_safe(self.paths.status_path, {})
+        live_json, telemetry_meta = read_live_status_safe(self.paths.status_path)
         new_alerts_df, _ = query_alerts_dataframe(self.paths.db_path, limit=100)
         if not new_alerts_df.empty and floor_id > 0:
             new_alerts_df = new_alerts_df[new_alerts_df["id"] > floor_id].copy()
 
         runner_stats = {}
         if runner is not None:
-            runner_stats = {
-                "windows_processed": runner.windows_processed,
-                "normal_windows": runner.normal_windows,
-                "anomalous_windows": runner.anomalous_windows,
-                "alerts_saved": runner.alerts_saved,
-                "duplicates_skipped": runner.duplicates_skipped,
-                "throughput_pps": round(runner.last_throughput_pps, 2),
-                "throughput_bps": round(runner.last_throughput_bps, 2),
-                "last_confidence": round(runner.last_confidence, 4),
-            }
+            runner_stats = runner.get_telemetry_snapshot()
+            if running:
+                live_json = {
+                    **live_json,
+                    "capture_status": "running",
+                    "capture": src_stats,
+                    "buffer": runner.buffer.stats(),
+                    **runner_stats,
+                }
 
         return {
             "running": running,
@@ -713,7 +1188,8 @@ class CaptureSessionManager:
             "finished_utc": finished_utc,
             "capture_stats": src_stats,
             "runner_stats": runner_stats,
-            "live_status": live_json if isinstance(live_json, dict) else {},
+            "live_status": live_json,
+            "telemetry_meta": telemetry_meta,
             "new_alerts": new_alerts_df,
             "last_result": last_result,
             "last_error": last_error,

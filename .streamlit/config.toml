@@ -1,15 +1,21 @@
 [theme]
 base = "dark"
-primaryColor = "#38BDF8"
-backgroundColor = "#090E1A"
-secondaryBackgroundColor = "#111827"
-textColor = "#E2E8F0"
+primaryColor = "#14B8A6"
+backgroundColor = "#080E1A"
+secondaryBackgroundColor = "#0C1424"
+textColor = "#F1F5F9"
 font = "sans serif"
 
 [server]
-headless = true
 address = "127.0.0.1"
+headless = true
 port = 8501
+enableCORS = false
+enableXsrfProtection = true
+
+[client]
+showSidebarNavigation = false
+toolbarMode = "minimal"
 
 [browser]
 gatherUsageStats = false

@@ -53,7 +53,9 @@ flowchart LR
 | **Layer 2 (Window + ML)** | `WindowLevelDetector` | Scores `1s` windows via `IsolationForest` (`v1_window`, 13f) with behavioral overrides & FP suppression |
 | **Layer 3 (Temporal)** | `TemporalSourceCorrelator` | Tracks cross-window destination-port unions and decaying per-source reputation to catch slow scans |
 | **Live & Fallback Capture** | `python/live_capture.py` | Probes Npcap (`wpcap.dll`) and Windows raw sockets (`SIO_RCVALL`); falls back cleanly to PCAP replay |
-| **SOC Dashboard** | `frontend/app.py` | 4-page dark Streamlit + Plotly UI (Overview, Live/Replay Monitoring, SQLite Alerts, Traffic Analytics) |
+| **SOC Dashboard** | `frontend/app.py` | Multi-page dark Streamlit + Plotly SOC console (Overview, Live Network, Security Alerts, Threat Analysis, System Health, Settings & About) |
+| **UI Telemetry Facade** | `python/ui_service.py` | Read-only SQLite alert queries, bounded live telemetry aggregation, and non-blocking replay/capture session control |
+| **Stdlib HTTP API** | `python/dashboard.py` | Lightweight loopback HTTP JSON endpoints (`/api/status`, `/api/alerts`) and minimal status page |
 | **Hardening** | `predict.py`, `alert_storage.py`, `dashboard.py` | SHA-256 `.joblib` verification, parameterized SQLite queries, loopback binding (`127.0.0.1`), XSS escaping |
 
 ### Supported Attack Categories
@@ -69,15 +71,19 @@ flowchart LR
 
 ## Dashboard Screenshots
 
-> Captured on Windows with real detections from `data/alerts.db` and `ui_demo_replay.pcap`. Because Npcap and Admin privileges are absent on the capture host, live NIC capture is shown disabled and **Live Monitoring** depicts a labeled **Demonstration / PCAP Replay** session.
+> Captured on Windows against real SQLite detections (`data/alerts.db`) and bounded streaming telemetry (`reports/live_status.json`) produced by PCAP replay (`ui_demo_replay.pcap`). Because Npcap and elevated raw-socket privileges are absent on the capture host, hardware NIC capture is reported as standby/replay-only rather than fabricated.
 
-| Overview Dashboard | Live Monitoring & Replay |
+| Overview Dashboard | Live Network Telemetry |
 |---|---|
-| ![Overview Dashboard](docs/screenshots/dashboard.png) | ![Live Monitoring](docs/screenshots/live-monitoring.png) |
+| ![Overview Dashboard](docs/screenshots/overview.png) | ![Live Network](docs/screenshots/live-network.png) |
 
-| Security Alerts Explorer | Traffic Analytics |
+| Security Alerts Explorer | Threat Analysis & Trends |
 |---|---|
-| ![Security Alerts Explorer](docs/screenshots/alerts.png) | ![Traffic Analytics](docs/screenshots/analytics.png) |
+| ![Security Alerts Explorer](docs/screenshots/security-alerts.png) | ![Threat Analysis](docs/screenshots/threat-analysis.png) |
+
+| System Health & Diagnostics | |
+|---|---|
+| ![System Health](docs/screenshots/system-health.png) | |
 
 ---
 
@@ -115,13 +121,13 @@ cmake -S . -B build -G "MinGW Makefiles" -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release
 ```
 
-### 2. Launch the UI
+### 2. Launch the SOC Dashboard & Telemetry Server
 
 ```powershell
-# Streamlit SOC Console (http://127.0.0.1:8501)
-.\.venv\Scripts\streamlit.exe run frontend\app.py
+# Sentinel NIDS Streamlit SOC Console (http://127.0.0.1:8501)
+.\.venv\Scripts\python.exe -m streamlit run frontend\app.py
 
-# Lightweight stdlib HTTP dashboard (http://127.0.0.1:8080)
+# Lightweight stdlib HTTP monitoring server (http://127.0.0.1:8080)
 .\.venv\Scripts\python.exe python\main.py --dashboard --port 8080
 ```
 
@@ -150,10 +156,10 @@ cmake --build build --config Release
 
 - **UI Server & Theme:** [.streamlit/config.toml](.streamlit/config.toml) (`127.0.0.1:8501`, dark theme, headless).
 - **Thresholds & Paths:** `DetectionConfig` (`python/advanced_detection.py`), `FlowRuleConfig` (`python/multilevel_detector.py`), `models/model_metadata.json`, and CLI flags (`--db`, `--log-file`, `--stats-file`, `--status-file`).
-- **Run Automated Tests (`59` tests):**
+- **Run Automated Tests (`61` tests):**
 
 ```powershell
-.\.venv\Scripts\pytest.exe -v
+.\.venv\Scripts\python.exe -m pytest -v
 ```
 
 ---
@@ -162,14 +168,19 @@ cmake --build build --config Release
 
 ```text
 .
-├── .streamlit/config.toml          # Dark theme & loopback server settings
+├── .streamlit/config.toml          # Dark SOC theme & loopback server settings
 ├── cpp/
 │   ├── include/                    # pcap_reader.hpp, traffic_analyzer.hpp
 │   └── src/                        # main.cpp, pcap_reader.cpp, traffic_analyzer.cpp
 ├── docs/
 │   ├── dataset_provenance.md       # CIC-DDoS2019 provenance & checksums
-│   └── screenshots/                # 4 SOC UI screenshots
-├── frontend/app.py                 # Streamlit + Plotly SOC dashboard
+│   └── screenshots/                # SOC UI screenshots across all dashboard pages
+├── frontend/
+│   ├── app.py                      # Streamlit entrypoint & session routing
+│   ├── theme.py                    # Centralized dark SOC design tokens & Plotly theme
+│   ├── icons.py                    # Lucide-style SVG icon set & Sentinel crest
+│   ├── components.py               # Reusable KPI cards, headers, charts & status bar
+│   └── pages/                      # overview, live_network, security_alerts, threat_analysis, system_health, settings_about
 ├── models/
 │   ├── isolation_forest.joblib     # Active v1 IsolationForest model & preprocessor
 │   ├── model_metadata.json         # Feature order, hyperparameters & SHA-256 digests

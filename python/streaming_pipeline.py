@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+import socket
+import threading
 import time
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
@@ -29,6 +31,17 @@ except ModuleNotFoundError:
     from reliability import AlertSuppressionCache, write_live_status_snapshot
 
 
+def _discover_local_ips() -> frozenset[str]:
+    """Return local host IPv4 addresses plus loopback for honest ingress/egress telemetry."""
+    ips: set[str] = {"127.0.0.1", "::1"}
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = str(info[4][0])
+            if ip:
+                ips.add(ip)
+    except OSError:
+        pass
+    return frozenset(ips)
 def _sample_std(count: int, sum_x: float, sum_x_sq: float) -> float:
     """Compute sample standard deviation (ddof=1) from running sum and sum-of-squares."""
     if count <= 1:
@@ -210,6 +223,7 @@ class StreamingWindowBuffer:
         self._closed_before_end: float = -math.inf
         self._rolling_pkts: deque[float] = deque(maxlen=3)
         self._rolling_ports: deque[float] = deque(maxlen=3)
+        self._local_ips: frozenset[str] = _discover_local_ips()
 
         self.packets_ingested = 0
         self.late_packets_dropped = 0
@@ -278,6 +292,8 @@ class StreamingWindowBuffer:
         sf_durs: list[float] = []
         sf_pps_list: list[float] = []
         flow_records: list[dict[str, Any]] = []
+        packets_in = 0
+        packets_out = 0
         for sf in bucket.subflows.values():
             span_s = max(0.0, sf.max_ts - sf.min_ts)
             dur_us = max(span_s * 1e6, 1.0) if sf.packets >= 2 else 0.0
@@ -286,6 +302,10 @@ class StreamingWindowBuffer:
             sf_pps_list.append(fpps)
             sf_mean_len = sf.sum_len / sf.packets if sf.packets > 0 else 0.0
             sf_std_len = _sample_std(sf.packets, sf.sum_len, sf.sum_len_sq)
+            if sf.dst_ip in self._local_ips and sf.src_ip not in self._local_ips:
+                packets_in += sf.packets
+            elif sf.src_ip in self._local_ips and sf.dst_ip not in self._local_ips:
+                packets_out += sf.packets
             flow_records.append(
                 {
                     "src_ip": sf.src_ip,
@@ -388,6 +408,9 @@ class StreamingWindowBuffer:
             "src_ports_set_detail": {k: set(v) for k, v in bucket.src_probe_ports_map.items()},
             "src_auth_detail": {f"{s}:{p}": c for (s, p), c in bucket.src_auth_counts.items()},
             "flow_records": flow_records,
+            "protocol_counts": dict(bucket.proto_counts),
+            "packets_in": packets_in,
+            "packets_out": packets_out,
         }
 
     def flush_ready(self, force: bool = False) -> list[dict[str, Any]]:
@@ -493,24 +516,129 @@ class StreamingDetectionRunner:
         self.last_throughput_pps = 0.0
         self.last_throughput_bps = 0.0
         self.last_confidence = 0.0
+        self.last_active_flows = 0
         self.latencies_ms: deque[float] = deque(maxlen=1000)
+
+        # Bounded telemetry additions (max 120 windows, cumulative protocol counts, max 25 flows)
+        self._telemetry_lock = threading.Lock()
+        self.recent_windows: deque[dict[str, Any]] = deque(maxlen=120)
+        self.protocol_counts: dict[str, int] = defaultdict(int)
+        self.recent_flows: deque[dict[str, Any]] = deque(maxlen=25)
+        self._last_status_emit_mono = 0.0
+        self._status_emit_interval_s = 0.25
 
     def _default_score_window(self, win: dict[str, Any]) -> dict[str, Any]:
         return self.multilevel.process_window(win)
+
+    def _record_window_telemetry(
+        self,
+        win: dict[str, Any],
+        scored: dict[str, Any],
+        elapsed_ms: float,
+    ) -> None:
+        win_start = float(win.get("window_start", 0.0))
+        win_end = float(win.get("window_end", win_start + self.buffer.window_seconds))
+        win_start_iso = format_utc_iso(win_start)
+        win_end_iso = format_utc_iso(win_end)
+        proto_map = win.get("protocol_counts")
+        tcp_pkts = int(win.get("tcp_packet_count", 0))
+        udp_pkts = int(win.get("udp_packet_count", 0))
+        total_pkts = int(win.get("packet_count", 0))
+
+        if isinstance(proto_map, dict) and proto_map:
+            icmp_pkts = int(proto_map.get("ICMP", 0))
+            other_pkts = sum(
+                int(cnt) for p, cnt in proto_map.items() if str(p).upper() not in {"TCP", "UDP", "ICMP"}
+            )
+        else:
+            icmp_pkts = 0
+            other_pkts = max(0, total_pkts - tcp_pkts - udp_pkts)
+            proto_map = {}
+            if tcp_pkts > 0:
+                proto_map["TCP"] = tcp_pkts
+            if udp_pkts > 0:
+                proto_map["UDP"] = udp_pkts
+            if other_pkts > 0:
+                proto_map["OTHER"] = other_pkts
+
+        flow_recs = win.get("flow_records") or []
+        if len(flow_recs) > 25:
+            top_flows = sorted(flow_recs, key=lambda f: int(f.get("packets", 0)), reverse=True)[:25]
+        else:
+            top_flows = list(flow_recs)
+
+        win_entry = {
+            "window_start": win_start,
+            "window_end": win_end,
+            "window_start_utc": win_start_iso,
+            "window_end_utc": win_end_iso,
+            "packet_count": total_pkts,
+            "total_bytes": int(win.get("total_bytes", 0)),
+            "packets_per_second": round(float(win.get("packets_per_second", 0.0)), 2),
+            "bytes_per_second": round(float(win.get("bytes_per_second", 0.0)), 2),
+            "packets_in": int(win.get("packets_in", 0)),
+            "packets_out": int(win.get("packets_out", 0)),
+            "tcp_packets": tcp_pkts,
+            "udp_packets": udp_pkts,
+            "icmp_packets": icmp_pkts,
+            "other_packets": other_pkts,
+            "active_flows": len(flow_recs),
+            "unique_source_ips": int(win.get("unique_source_ips", 0)),
+            "unique_destination_ips": int(win.get("unique_destination_ips", 0)),
+            "unique_destination_ports": int(win.get("unique_destination_ports", 0)),
+            "prediction": str(scored.get("prediction", "NORMAL")),
+            "detection_type": str(scored.get("detection_type", "NORMAL")),
+            "severity": str(scored.get("severity", "NONE")),
+            "anomaly_score": round(float(scored.get("anomaly_score", 0.0)), 6),
+            "active_layers": [str(lyr) for lyr in (scored.get("active_layers") or [])],
+            "detection_latency_ms": round(elapsed_ms, 3),
+        }
+
+        flow_entries = [
+            {
+                "window_start_utc": win_start_iso,
+                "src_ip": str(f.get("src_ip", "") or ""),
+                "dst_ip": str(f.get("dst_ip", "") or ""),
+                "dst_port": f.get("dst_port"),
+                "protocol": str(f.get("protocol", "OTHER") or "OTHER"),
+                "packets": int(f.get("packets", 0)),
+                "bytes": int(f.get("bytes", 0)),
+                "packets_per_sec": round(float(f.get("flow_packets_per_sec", 0.0)), 2),
+                "bytes_per_sec": round(float(f.get("flow_bytes_per_sec", 0.0)), 2),
+                "duration_ms": round(float(f.get("flow_duration_us", 0.0)) / 1000.0, 3),
+                "syn_flag_count": int(f.get("syn_flag_count", 0)),
+                "ack_flag_count": int(f.get("ack_flag_count", 0)),
+                "rst_flag_count": int(f.get("rst_flag_count", 0)),
+                "fin_flag_count": int(f.get("fin_flag_count", 0)),
+                "window_prediction": str(scored.get("prediction", "NORMAL")),
+                "window_detection_type": str(scored.get("detection_type", "NORMAL")),
+            }
+            for f in top_flows
+        ]
+
+        with self._telemetry_lock:
+            self.last_active_flows = len(flow_recs)
+            self.recent_windows.append(win_entry)
+            for proto_key, cnt in proto_map.items():
+                self.protocol_counts[str(proto_key).upper()] += int(cnt)
+            for fe in flow_entries:
+                self.recent_flows.append(fe)
 
     def _handle_window(self, win: dict[str, Any], source_label: str) -> dict[str, Any]:
         t0 = time.perf_counter()
         scored = self._detector_fn(win) if self._detector_fn is not None else self._default_score_window(win)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        self.latencies_ms.append(elapsed_ms)
 
-        self.windows_processed += 1
-        self.last_throughput_pps = float(win.get("packets_per_second", 0.0))
-        self.last_throughput_bps = float(win.get("bytes_per_second", 0.0))
-        self.last_confidence = float(scored.get("confidence", 0.0))
+        with self._telemetry_lock:
+            self.latencies_ms.append(elapsed_ms)
+            self.windows_processed += 1
+            self.last_throughput_pps = float(win.get("packets_per_second", 0.0))
+            self.last_throughput_bps = float(win.get("bytes_per_second", 0.0))
+            self.last_confidence = float(scored.get("confidence", 0.0))
 
         if scored["prediction"] == "ANOMALOUS":
-            self.anomalous_windows += 1
+            with self._telemetry_lock:
+                self.anomalous_windows += 1
             sev = str(scored.get("severity", "MEDIUM"))
             dtype = str(scored.get("detection_type", "ANOMALOUS_BEHAVIOR"))
             src_ip = str(scored.get("src_ip", win.get("dominant_src_ip", "")) or "")
@@ -543,10 +671,11 @@ class StreamingDetectionRunner:
                 }
                 inserted = save_alert(alert_rec, db_path=self.db_path, dedup_cooldown_seconds=0, ensure_schema=False)
                 if inserted:
-                    self.alerts_saved += 1
-                    if sev in self.severity_counts:
-                        self.severity_counts[sev] += 1
-                    self.type_counts[dtype] += 1
+                    with self._telemetry_lock:
+                        self.alerts_saved += 1
+                        if sev in self.severity_counts:
+                            self.severity_counts[sev] += 1
+                        self.type_counts[dtype] += 1
                     if self.log_path is not None:
                         log_event(
                             "streaming_alert",
@@ -562,25 +691,34 @@ class StreamingDetectionRunner:
                             window_start=win_start_iso,
                         )
                 else:
-                    self.duplicates_skipped += 1
+                    with self._telemetry_lock:
+                        self.duplicates_skipped += 1
             else:
-                self.duplicates_skipped += 1
+                with self._telemetry_lock:
+                    self.duplicates_skipped += 1
         else:
-            self.normal_windows += 1
+            with self._telemetry_lock:
+                self.normal_windows += 1
 
+        self._record_window_telemetry(win, scored, elapsed_ms)
         scored["detection_latency_ms"] = round(elapsed_ms, 3)
         return scored
 
-    def _emit_status(self, source: BaseCaptureSource, capture_status: str) -> None:
-        if self.status_path is None:
-            return
-        lats = list(self.latencies_ms)
-        write_live_status_snapshot(
-            self.status_path,
-            {
+    def build_status_payload(
+        self,
+        source: BaseCaptureSource | None = None,
+        capture_status: str = "running",
+    ) -> dict[str, Any]:
+        """Thread-safely assemble live telemetry snapshot without exposing raw packet headers."""
+        with self._telemetry_lock:
+            lats = list(self.latencies_ms)
+            recent_wins = list(self.recent_windows)
+            proto_counts = dict(self.protocol_counts)
+            recent_flows = list(self.recent_flows)
+            payload: dict[str, Any] = {
                 "updated_at_utc": utc_now_iso(),
                 "capture_status": capture_status,
-                "capture": source.stats(),
+                "capture": source.stats() if source is not None else {},
                 "buffer": self.buffer.stats(),
                 "windows_processed": self.windows_processed,
                 "normal_windows": self.normal_windows,
@@ -592,11 +730,51 @@ class StreamingDetectionRunner:
                 "throughput_pps": round(self.last_throughput_pps, 2),
                 "throughput_bps": round(self.last_throughput_bps, 2),
                 "last_confidence": round(self.last_confidence, 4),
+                "active_flows": self.last_active_flows,
                 "avg_latency_ms": round(sum(lats) / len(lats), 3) if lats else 0.0,
                 "peak_latency_ms": round(max(lats), 3) if lats else 0.0,
                 "suspicious_sources": self.multilevel.reputation.top_suspicious_sources(limit=10),
-            },
-        )
+                "layers_ready": {
+                    "L1_FLOW": True,
+                    "L2_WINDOW": True,
+                    "L3_CORRELATION": True,
+                },
+                "recent_windows": recent_wins,
+                "protocol_counts": proto_counts,
+                "recent_flows": recent_flows,
+            }
+        return payload
+
+    def get_telemetry_snapshot(self) -> dict[str, Any]:
+        """Return a thread-safe snapshot of counters and bounded live telemetry for UI polling."""
+        with self._telemetry_lock:
+            lats = list(self.latencies_ms)
+            return {
+                "windows_processed": self.windows_processed,
+                "normal_windows": self.normal_windows,
+                "anomalous_windows": self.anomalous_windows,
+                "alerts_saved": self.alerts_saved,
+                "duplicates_skipped": self.duplicates_skipped,
+                "throughput_pps": round(self.last_throughput_pps, 2),
+                "throughput_bps": round(self.last_throughput_bps, 2),
+                "last_confidence": round(self.last_confidence, 4),
+                "active_flows": self.last_active_flows,
+                "avg_latency_ms": round(sum(lats) / len(lats), 3) if lats else 0.0,
+                "peak_latency_ms": round(max(lats), 3) if lats else 0.0,
+                "recent_windows": list(self.recent_windows),
+                "protocol_counts": dict(self.protocol_counts),
+                "recent_flows": list(self.recent_flows),
+                "suspicious_sources": self.multilevel.reputation.top_suspicious_sources(limit=10),
+            }
+
+    def _emit_status(self, source: BaseCaptureSource, capture_status: str, *, force: bool = False) -> None:
+        if self.status_path is None:
+            return
+        now_mono = time.monotonic()
+        if not force and capture_status == "running" and (now_mono - self._last_status_emit_mono) < self._status_emit_interval_s:
+            return
+        self._last_status_emit_mono = now_mono
+        write_live_status_snapshot(self.status_path, self.build_status_payload(source, capture_status))
 
     def run_source(
         self,
@@ -611,7 +789,7 @@ class StreamingDetectionRunner:
         start_wall = time.perf_counter()
         results: list[dict[str, Any]] = []
         source.start()
-        self._emit_status(source, "running")
+        self._emit_status(source, "running", force=True)
         try:
             idle_polls = 0
             while True:
@@ -630,15 +808,19 @@ class StreamingDetectionRunner:
                 idle_polls = 0
                 flushed = self.buffer.ingest_packet(pkt)
                 if flushed:
+                    has_anom = False
                     for win in flushed:
-                        results.append(self._handle_window(win, source_label))
-                    self._emit_status(source, "running")
+                        scored = self._handle_window(win, source_label)
+                        results.append(scored)
+                        if scored.get("prediction") == "ANOMALOUS":
+                            has_anom = True
+                    self._emit_status(source, "running", force=has_anom)
 
             for win in self.buffer.flush_ready(force=True):
                 results.append(self._handle_window(win, source_label))
         finally:
             source.stop()
-            self._emit_status(source, "stopped")
+            self._emit_status(source, "stopped", force=True)
 
         total_ms = (time.perf_counter() - start_wall) * 1000.0
         if self.stats_path is not None:

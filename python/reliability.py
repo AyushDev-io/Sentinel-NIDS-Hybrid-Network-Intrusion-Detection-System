@@ -193,5 +193,5 @@ def write_live_status_snapshot(
         "resources": get_system_resource_usage(),
     }
     tmp_path = status_path.with_suffix(".json.tmp")
-    tmp_path.write_text(json.dumps(enriched, indent=2), encoding="utf-8")
+    tmp_path.write_text(json.dumps(enriched, separators=(",", ":")), encoding="utf-8")
     tmp_path.replace(status_path)
