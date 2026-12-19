@@ -16,3 +16,5 @@ models/*.joblib
 models/**/*.joblib
 !models/isolation_forest.joblib
 !models/feature_preprocessor.joblib
+.agent/
+.agents/
